@@ -119,13 +119,19 @@ struct SlotSizes {
     size_t npix = 0, n = 0, bands = 0, inBytes = 0, symCap = 0, outCap = 0, passCap = 0, dataCap = 0, lut3d = 0;
     // allocation granularity assumed for the estimate
     static size_t page(size_t b) { return (b + (2u << 20) - 1) & ~(size_t)((2u << 20) - 1); }
-    size_t deviceBytes() const {
+    size_t deviceBytes(bool includeHostCoherent, bool includeHostCached) const {
         const size_t sizes[] = {(inBytes + 3) & ~(size_t)3, 65536 * 4, CP_COUNT * 4, lut3d,       npix * 12,
                                 npix * 12,   n * kCblkArea * 4, n * 16,       bands * 16,  n * 16,      passCap * 4,
                                 passCap * 4, passCap * 4,       n * 2 * 24 * 4, symCap,    outCap,      64,
                                 (n + 1) * 8, n * 4,             npix * 6 + 64};
         size_t total = 0;
         for (size_t b : sizes) total += page(b);
+        if (includeHostCoherent) {
+            for (size_t b : {inBytes, (size_t)64}) total += page(b);
+        }
+        if (includeHostCached) {
+            for (size_t b : {n * 20, passCap * 8, dataCap, (size_t)128}) total += page(b);
+        }
         return total;
     }
 };
@@ -162,7 +168,7 @@ private:
     void init(VulkanDevice& d, const FrameLayout& L, const EncodeSettings& s) {
         const uint32_t qi = d.nextQueue_.fetch_add(1);
         queue_ = &d.queues_[qi % d.queues_.size()];
-        xferQueue_ = &d.xferQueues_[qi % d.xferQueues_.size()];
+        xferQueue_ = d.xferQueues_.empty() ? queue_ : &d.xferQueues_[qi % d.xferQueues_.size()];
         const SlotSizes z = slotSizes(L, s);
         const size_t npix = z.npix;
         n_ = (uint32_t)z.n;
@@ -171,7 +177,7 @@ private:
         passCap_ = z.passCap;
         dataCap_ = z.dataCap;
         inBytes_ = z.inBytes;
-        staging_ = d.createBuffer(inBytes_, 0, kHostCoherent);
+        staging_ = d.createBuffer(inBytes_, 0, kHostCoherent, 0, false);
         rgb_ = d.createBuffer((inBytes_ + 3) & ~3ull, 0, kDevLocal);
         lut_ = d.createBuffer(65536 * 4, 0, kDevLocal);
         params_ = d.createBuffer(CP_COUNT * 4, 0, kDevLocal);
@@ -196,7 +202,7 @@ private:
         hostInfo_ = d.createBuffer((size_t)n_ * 20, 0, kHostCached, kHostCoherent);
         hostPass_ = d.createBuffer(passCap_ * 8, 0, kHostCached, kHostCoherent);
         hostData_ = d.createBuffer(dataCap_, 0, kHostCached, kHostCoherent);
-        hostSmall_ = d.createBuffer(128, 0, kHostCached, kHostCoherent);
+        hostSmall_ = d.createBuffer(128, 0, kHostCached, kHostCoherent, false);
         setSlopeThreshold(0.0);
 
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -240,25 +246,28 @@ private:
             std::lock_guard<std::mutex> l(queue_->m);
             vkQueueWaitIdle(queue_->q);
         }
-        if (xferQueue_) {
+        if (xferQueue_ && xferQueue_ != queue_) {
             std::lock_guard<std::mutex> l(xferQueue_->m);
             vkQueueWaitIdle(xferQueue_->q);
         }
         if (queries_) vkDestroyQueryPool(d_.dev_, queries_, nullptr);
         for (VkEvent e : events_) vkDestroyEvent(d_.dev_, e, nullptr);
         events_.clear();
-        vkDestroySemaphore(d_.dev_, uploaded_, nullptr);
-        vkDestroyFence(d_.dev_, fence_, nullptr);
-        vkDestroyCommandPool(d_.dev_, pool_, nullptr);
-        vkDestroyCommandPool(d_.dev_, xferPool_, nullptr);
+        if (uploaded_) vkDestroySemaphore(d_.dev_, uploaded_, nullptr);
+        if (fence_) vkDestroyFence(d_.dev_, fence_, nullptr);
+        if (pool_) vkDestroyCommandPool(d_.dev_, pool_, nullptr);
+        if (xferPool_) vkDestroyCommandPool(d_.dev_, xferPool_, nullptr);
         queries_ = VK_NULL_HANDLE;
         uploaded_ = VK_NULL_HANDLE;
         fence_ = VK_NULL_HANDLE;
         pool_ = xferPool_ = VK_NULL_HANDLE;
-        for (Buffer* b : {&staging_, &rgb_, &lut_, &params_, &lut3d_, &frameParams_, &planesA_, &planesB_, &coeffs_, &cblkTab_,
-                          &bandTab_, &info_, &passEnd_, &passDist_, &passLen_, &chunks_, &symbols_, &out_, &counters_,
-                          &offsets_, &perm_, &xyz_, &hostInfo_, &hostPass_, &hostData_, &hostSmall_})
-            d_.destroy(*b);
+        d_.destroyBuffers({&staging_, &rgb_, &lut_, &params_, &lut3d_, &frameParams_, &planesA_, &planesB_, &coeffs_,
+                           &cblkTab_, &bandTab_, &info_, &passEnd_, &passDist_, &passLen_, &chunks_, &symbols_, &out_,
+                           &counters_, &offsets_, &perm_, &xyz_, &hostInfo_, &hostPass_, &hostData_, &hostSmall_});
+        if (d_.flushFreeOnRelease_ && queue_) {
+            std::lock_guard<std::mutex> l(queue_->m);
+            vkQueueWaitIdle(queue_->q);
+        }
     }
 
 public:
@@ -308,13 +317,14 @@ public:
         if (tm) {
             tm->symbols = small[0];
             tm->codedBytes = totalData;
-            fillTimings(*tm);
             tm->total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            fillTimings(*tm);
         }
     }
 
 private:
     void submitAndWait(VkCommandBuffer cb) {
+        auto bdaLock = d_.lockBdaUse();
         VkSubmitInfo up{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         up.commandBufferCount = 1;
         up.pCommandBuffers = &cmdUpload_;
@@ -341,7 +351,7 @@ private:
 
     // One-off transfer through a temporary host-visible buffer.
     void transfer(Buffer& devBuf, const void* src, void* dst, size_t bytes) {
-        Buffer tmp = d_.createBuffer(bytes, 0, kHostCached, kHostCoherent);
+        Buffer tmp = d_.createBuffer(bytes, 0, kHostCached, kHostCoherent, false);
         if (src) std::memcpy(tmp.map, src, bytes);
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cai.commandPool = pool_;
@@ -363,10 +373,13 @@ private:
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
         {
-            std::lock_guard<std::mutex> l(queue_->m);
-            VKCHECK(vkQueueSubmit(queue_->q, 1, &si, f));
+            auto bdaLock = d_.lockBdaUse();
+            {
+                std::lock_guard<std::mutex> l(queue_->m);
+                VKCHECK(vkQueueSubmit(queue_->q, 1, &si, f));
+            }
+            vkWaitForFences(d_.dev_, 1, &f, VK_TRUE, UINT64_MAX);
         }
-        vkWaitForFences(d_.dev_, 1, &f, VK_TRUE, UINT64_MAX);
         vkDestroyFence(d_.dev_, f, nullptr);
         vkFreeCommandBuffers(d_.dev_, cai.commandPool, 1, &cb);
         if (dst) std::memcpy(dst, tmp.map, bytes);
@@ -546,20 +559,24 @@ private:
     }
 
     void fillTimings(FrameTimings& tm) {
+        tm.upload = tm.color = tm.dwt = tm.quant = tm.t1 = tm.t1cm = tm.t1mq = tm.download = tm.gpu = 0.0;
         if (!queries_) return;
         uint64_t ts[TS_COUNT];
-        if (vkGetQueryPoolResults(d_.dev_, queries_, 0, TS_COUNT, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        if (vkGetQueryPoolResults(d_.dev_, queries_, 0, TS_COUNT, sizeof ts, ts, 8,
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS)
             return;
-        const double k = d_.timestampPeriod_ * 1e-6;
+        double d[TS_COUNT - 1];
+        if (!d_.readTimestamps(ts, TS_COUNT, tm.total, d)) return;
         tm.upload = 0;  // runs on the copy engine, overlapped with other frames
-        tm.color = (ts[TS_COLOR] - ts[TS_UPLOAD]) * k;
-        tm.dwt = (ts[TS_DWT] - ts[TS_COLOR]) * k;
-        tm.quant = (ts[TS_QUANT] - ts[TS_DWT]) * k;
-        tm.t1 = (ts[TS_T1MQ] - ts[TS_QUANT]) * k;
-        tm.t1cm = (ts[TS_T1CM] - ts[TS_QUANT]) * k;
-        tm.t1mq = (ts[TS_T1MQ] - ts[TS_T1CM]) * k;
-        tm.download = (ts[TS_END] - ts[TS_T1MQ]) * k;
-        tm.gpu = (ts[TS_END] - ts[TS_START]) * k;
+        tm.color = d[TS_COLOR - 1];
+        tm.dwt = d[TS_DWT - 1];
+        tm.quant = d[TS_QUANT - 1];
+        tm.t1cm = d[TS_T1CM - 1];
+        tm.t1mq = d[TS_T1MQ - 1];
+        tm.t1 = tm.t1cm + tm.t1mq;
+        tm.download = d[TS_END - 1];
+        tm.gpu = 0.0;
+        for (double v : d) tm.gpu += v;
     }
 
     PcQuant quantPc() const {
@@ -587,10 +604,13 @@ private:
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
         {
-            std::lock_guard<std::mutex> l(queue_->m);
-            VKCHECK(vkQueueSubmit(queue_->q, 1, &si, f));
+            auto bdaLock = d_.lockBdaUse();
+            {
+                std::lock_guard<std::mutex> l(queue_->m);
+                VKCHECK(vkQueueSubmit(queue_->q, 1, &si, f));
+            }
+            vkWaitForFences(d_.dev_, 1, &f, VK_TRUE, UINT64_MAX);
         }
-        vkWaitForFences(d_.dev_, 1, &f, VK_TRUE, UINT64_MAX);
         vkDestroyFence(d_.dev_, f, nullptr);
         vkFreeCommandBuffers(d_.dev_, pool_, 1, &cb);
     }
@@ -648,12 +668,35 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice phys, const Logger& log) : phys_(phy
     timestampPeriod_ = props.limits.timestampPeriod;
     vkGetPhysicalDeviceMemoryProperties(phys, &memProps_);
 
+    // Identify the largest device-local heap (same heap memory() inspects) and whether
+    // host-visible buffers land on it (unified-memory GPUs such as Apple Silicon).
+    uint64_t bestHeapSize = 0;
+    for (uint32_t h = 0; h < memProps_.memoryHeapCount; ++h) {
+        const VkMemoryHeap& mh = memProps_.memoryHeaps[h];
+        if ((mh.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mh.size > bestHeapSize) {
+            bestHeapSize = mh.size;
+            deviceHeap_ = h;
+        }
+    }
+    auto onDeviceHeap = [&](VkMemoryPropertyFlags want, VkMemoryPropertyFlags fallback = 0) {
+        uint32_t t = findType(~0u, want);
+        if (t == UINT32_MAX && fallback) t = findType(~0u, fallback);
+        return t != UINT32_MAX && memProps_.memoryTypes[t].heapIndex == deviceHeap_;
+    };
+    hostCoherentOnDeviceHeap_ = onDeviceHeap(kHostCoherent);
+    hostCachedOnDeviceHeap_ = onDeviceHeap(kHostCached, kHostCoherent);
+
+    VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     VkPhysicalDeviceSubgroupProperties sgp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     VkPhysicalDeviceSubgroupSizeControlProperties sscp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+    dp.pNext = &sgp;
     sgp.pNext = &sscp;
     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-    p2.pNext = &sgp;
+    p2.pNext = &dp;
     vkGetPhysicalDeviceProperties2(phys, &p2);
+    driverId_ = (uint32_t)dp.driverID;
+    syncBdaDestroy_ = (dp.driverID == VK_DRIVER_ID_MOLTENVK);
+    flushFreeOnRelease_ = (driverId_ == kDriverIdMesaKosmicKrisp);
     const VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
                                         VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
                                         VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
@@ -684,7 +727,12 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice phys, const Logger& log) : phys_(phy
                 break;
             }
     if (family_ == UINT32_MAX) throw std::runtime_error("no compute queue");
-    if (!qf[family_].timestampValidBits) timestamps_ = false;
+    timestampValidBits_ = qf[family_].timestampValidBits;
+    if (!timestampValidBits_ || !(timestampPeriod_ > 0.0f) || !std::isfinite(timestampPeriod_)) timestamps_ = false;
+    // KosmicKrisp (Mesa Vulkan-on-Metal) returns flat values for queries 0..3 and 0 for
+    // queries 4+ within a single command buffer despite advertising 64-bit timestamps.
+    // Disable GPU timestamp queries there and report honest wall-clock timing instead.
+    if (driverId_ == kDriverIdMesaKosmicKrisp) timestamps_ = false;
     // A transfer-only family maps to the copy (DMA) engines: uploads there overlap with
     // compute work of other frames in flight.
     xferFamily_ = family_;
@@ -756,9 +804,11 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice phys, const Logger& log) : phys_(phy
         queues_.push_back({});
         vkGetDeviceQueue(dev_, family_, i, &queues_.back().q);
     }
-    for (uint32_t i = 0; i < numXfer_; ++i) {
-        xferQueues_.push_back({});
-        vkGetDeviceQueue(dev_, xferFamily_, i, &xferQueues_.back().q);
+    if (xferFamily_ != family_) {
+        for (uint32_t i = 0; i < numXfer_; ++i) {
+            xferQueues_.push_back({});
+            vkGetDeviceQueue(dev_, xferFamily_, i, &xferQueues_.back().q);
+        }
     }
 
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushSize};
@@ -778,8 +828,13 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice phys, const Logger& log) : phys_(phy
     pipes_[P_ORDER] = makePipe(order_spv, sizeof order_spv, false);
     if (log_) {
         char buf[512];
-        std::snprintf(buf, sizeof buf, "vulkan: %s (%u compute queues, %u transfer queues, subgroup %u%s)",
-                      name_.c_str(), numQueues_, numXfer_, sgp.subgroupSize, forceSubgroup32_ ? " -> 32" : "");
+        const char* tsNote = timestamps_
+                                 ? ""
+                                 : (driverId_ == kDriverIdMesaKosmicKrisp
+                                        ? ", GPU stage timestamps disabled on KosmicKrisp (wall-clock only)"
+                                        : ", wall-clock timing only");
+        std::snprintf(buf, sizeof buf, "vulkan: %s (%u compute queues, %u transfer queues, subgroup %u%s%s)",
+                      name_.c_str(), numQueues_, numXfer_, sgp.subgroupSize, forceSubgroup32_ ? " -> 32" : "", tsNote);
         log_(LogLevel::Info, buf);
     }
 }
@@ -789,7 +844,7 @@ std::unique_ptr<EncoderSlot> VulkanDevice::createSlot(const FrameLayout& L, cons
 }
 
 uint64_t VulkanDevice::slotBytes(const FrameLayout& L, const EncodeSettings& s) const {
-    return slotSizes(L, s).deviceBytes();
+    return slotSizes(L, s).deviceBytes(hostCoherentOnDeviceHeap_, hostCachedOnDeviceHeap_);
 }
 
 namespace {

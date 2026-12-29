@@ -58,11 +58,14 @@ public:
 
 // Device memory as the driver sees it right now. `available` is what this process may
 // still allocate (free memory, or the driver's budget less our own use), so it shrinks
-// when other processes take memory. Both 0 when the backend cannot tell (CPU).
+// when other processes take memory. `used` (when `usageKnown` is set) is this process's
+// current allocation on the device heap. All 0 when the backend cannot tell (CPU).
 struct DeviceMemory {
     uint64_t total = 0;
     uint64_t available = 0;
-    bool budgeted = false;  // available is meaningful
+    uint64_t used = 0;
+    bool budgeted = false;    // available is meaningful
+    bool usageKnown = false;  // used is meaningful
 };
 
 // createSlot() throws this when the device (or pinned host) memory for a slot cannot be

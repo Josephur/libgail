@@ -76,19 +76,19 @@ public:
 
         // The coded blocks, longest first, packed into subgroups of 32 by a byte budget: a
         // subgroup runs as long as its longest invocation, so a long block gets one to
-        // itself and short ones share. Slots left over are marked empty.
+        // itself and short ones share. Slots left over are marked empty. Pack on the host
+        // first so the descriptor buffer is sized to the actual count instead of 32x.
         order_.clear();
         for (int i : wanted_)
             if (blocks[i].passes && (size_t)blocks[i].offset + blocks[i].len <= size) order_.push_back(i);
         std::sort(order_.begin(), order_.end(), [&](int a, int b) { return blocks[a].len > blocks[b].len; });
-        ensureInput(size, order_.size() * 32 + 32);
-        BlockDesc* descs = (BlockDesc*)hostDescs_.map;
-        uint32_t n = 0, inGroup = 0, groupBytes = 0;
+        descsTmp_.clear();
+        uint32_t inGroup = 0, groupBytes = 0;
         const BlockDesc empty{0, 0, 0, kNoBlock, 0.f, 0};
         for (int i : order_) {
             const CblkCode& c = blocks[i];
             if (inGroup && (inGroup == 32 || groupBytes + c.len > budget_)) {
-                for (; inGroup < 32; ++inGroup) descs[n++] = empty;
+                for (; inGroup < 32; ++inGroup) descsTmp_.push_back(empty);
                 inGroup = 0;
                 groupBytes = 0;
             }
@@ -102,10 +102,13 @@ public:
             d.dst = (uint32_t)b.comp * npix + (uint32_t)(b.py0 + cb.y0) * W + (uint32_t)(b.px0 + cb.x0);
             d.halfStep = 0.5f * b.delta;
             d.pad = 0;
-            descs[n++] = d;
+            descsTmp_.push_back(d);
             ++inGroup;
             groupBytes += c.len;
         }
+        const uint32_t n = (uint32_t)descsTmp_.size();
+        ensureInput(size, n);
+        if (n) std::memcpy(hostDescs_.map, descsTmp_.data(), (size_t)n * sizeof(BlockDesc));
         std::memcpy(hostBytes_.map, data, size);
 
         const bool tapWavelet = tm && tm->wavelet;
@@ -165,15 +168,18 @@ public:
                 std::memcpy((uint8_t*)dst + (ptrdiff_t)y * strideBytes, (uint8_t*)hostOut_.map + (size_t)y * rowBytes, rowBytes);
         }
         if (tm) {
-            uint64_t ts[TS_COUNT];
-            if (queries_ && !tapWavelet &&
-                vkGetQueryPoolResults(d_.dev_, queries_, 0, TS_COUNT, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-                const double ms = d_.timestampPeriod_ * 1e-6;
-                tm->t1 = (double)(ts[TS_T1] - ts[TS_START]) * ms;
-                tm->dwt = (double)(ts[TS_DWT] - ts[TS_T1]) * ms;
-                tm->color = (double)(ts[TS_END] - ts[TS_DWT]) * ms;
-            }
             tm->total = msSince(t0);
+            tm->t1 = tm->dwt = tm->color = 0.0;
+            uint64_t ts[TS_COUNT];
+            double d[TS_COUNT - 1];
+            if (queries_ && !tapWavelet &&
+                vkGetQueryPoolResults(d_.dev_, queries_, 0, TS_COUNT, sizeof ts, ts, 8,
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
+                d_.readTimestamps(ts, TS_COUNT, tm->total, d)) {
+                tm->t1 = d[0];
+                tm->dwt = d[1];
+                tm->color = d[2];
+            }
         }
     }
 
@@ -202,7 +208,7 @@ private:
         planesA_ = d_.createBuffer(npix * 12, 0, kDevLocal);
         planesB_ = d_.createBuffer(npix * 12, 0, kDevLocal);
         out_ = d_.createBuffer(outBytes + 64, 0, kDevLocal);
-        hostOut_ = d_.createBuffer(outBytes + 64, 0, kHostCached, kHostCoherent);
+        hostOut_ = d_.createBuffer(outBytes + 64, 0, kHostCached, kHostCoherent, false);
         tables_ = d_.createBuffer(kT1dZcSize + kT1dScSize, 0, kDevLocal);
 
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -222,7 +228,11 @@ private:
             qpci.queryCount = TS_COUNT;
             VKCHECK(vkCreateQueryPool(d_.dev_, &qpci, nullptr, &queries_));
         }
-        ensureInput(1500000, (size_t)wanted_.size() + 32);  // a DCI frame is at most 250 Mbit/s over 24 frames
+        // A DCI frame is at most 250 Mbit/s over 24 frames (~1.3 MB); pre-size descriptors
+        // for that plus subgroup padding so normal frames never reallocate during decode().
+        const size_t padSlots = ((size_t)(1500000u / budget_) + 2u) * 32u;
+        const size_t initDescs = std::min((size_t)wanted_.size() * 32u + 32u, (size_t)wanted_.size() + padSlots);
+        ensureInput(1500000, initDescs);
 
         // The context tables go to the device once, through the input staging buffer
         uint8_t* t = (uint8_t*)hostBytes_.map;
@@ -235,23 +245,31 @@ private:
 
     // Room for a frame of `bytes` and `ndesc` descriptors, on the host and on the device.
     void ensureInput(size_t bytes, size_t ndesc) {
-        if (bytes > capBytes_) {
+        const bool growBytes = bytes > capBytes_;
+        const bool growDescs = ndesc > capDescs_;
+        if (!growBytes && !growDescs) return;
+        std::unique_lock<std::shared_mutex> bdaLock;
+        if (d_.syncBdaDestroy_ && (bytes_.addr || descs_.addr)) {
+            bdaLock = std::unique_lock<std::shared_mutex>(d_.bdaMutex_);
+            d_.waitAllQueuesLocked();
+        } else if (bytes_.buf || descs_.buf) {
             waitIdle();
+        }
+        if (growBytes) {
             d_.destroy(hostBytes_);
             d_.destroy(bytes_);
             capBytes_ = 0;
             const size_t cap = (bytes + bytes / 2 + 3) & ~(size_t)3;
-            hostBytes_ = d_.createBuffer(cap, 0, kHostCoherent);
+            hostBytes_ = d_.createBuffer(cap, 0, kHostCoherent, 0, false);
             bytes_ = d_.createBuffer(cap, 0, kDevLocal);
             capBytes_ = cap;
         }
-        if (ndesc > capDescs_) {
-            waitIdle();
+        if (growDescs) {
             d_.destroy(hostDescs_);
             d_.destroy(descs_);
             capDescs_ = 0;
             const size_t cap = ndesc + ndesc / 2;
-            hostDescs_ = d_.createBuffer(cap * sizeof(BlockDesc), 0, kHostCoherent);
+            hostDescs_ = d_.createBuffer(cap * sizeof(BlockDesc), 0, kHostCoherent, 0, false);
             descs_ = d_.createBuffer(cap * sizeof(BlockDesc), 0, kDevLocal);
             capDescs_ = cap;
         }
@@ -267,6 +285,7 @@ private:
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_;
+        auto bdaLock = d_.lockBdaUse();
         VKCHECK(vkResetFences(d_.dev_, 1, &fence_));
         {
             std::lock_guard<std::mutex> l(queue_->m);
@@ -300,7 +319,7 @@ private:
     }
     // Copies part of a device buffer to host memory (tests only: one submission each).
     void readBack(Buffer& b, VkDeviceSize offset, void* dst, size_t bytes) {
-        Buffer tmp = d_.createBuffer(bytes, 0, kHostCoherent);
+        Buffer tmp = d_.createBuffer(bytes, 0, kHostCoherent, 0, false);
         begin();
         VkBufferCopy c{offset, 0, (VkDeviceSize)bytes};
         vkCmdCopyBuffer(cmd_, b.buf, tmp.buf, 1, &c);
@@ -317,7 +336,8 @@ private:
         queries_ = VK_NULL_HANDLE;
         fence_ = VK_NULL_HANDLE;
         pool_ = VK_NULL_HANDLE;
-        for (Buffer* b : {&planesA_, &planesB_, &out_, &hostOut_, &tables_, &hostBytes_, &bytes_, &hostDescs_, &descs_}) d_.destroy(*b);
+        d_.destroyBuffers({&planesA_, &planesB_, &out_, &hostOut_, &tables_, &hostBytes_, &bytes_, &hostDescs_, &descs_});
+        if (d_.flushFreeOnRelease_) waitIdle();
     }
 
     VulkanDevice& d_;
@@ -332,6 +352,7 @@ private:
     size_t capBytes_ = 0, capDescs_ = 0;
     uint32_t budget_ = 2000;
     std::vector<int> ws_, hs_, wanted_, order_;
+    std::vector<BlockDesc> descsTmp_;
     int outW_ = 0, outH_ = 0;
 };
 

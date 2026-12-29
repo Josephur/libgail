@@ -127,7 +127,10 @@ const char* deviceName(GailCudaDevice* d) { return d->name.c_str(); }
 int deviceMemory(GailCudaDevice* d, GailCudaMemory* out) {
     return guarded([&] {
         const DeviceMemory m = d->device->memory();
-        const auto& [total, available, budgeted] = m;
+        // CUDA reports global free memory (cudaMemGetInfo), not per-process heap usage.
+        const auto& [total, available, used, budgeted, usageKnown] = m;
+        (void)used;
+        (void)usageKnown;
         *out = {total, available, budgeted ? 1 : 0};
     });
 }
