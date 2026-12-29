@@ -2,25 +2,22 @@
 // SPDX-License-Identifier: MIT
 // Native planar Y'CbCr (4:2:0, 4:2:2 or 4:4:4) -> R'G'B' (bilinear chroma upsampling, range
 // expansion, matrix), or planar G'B'R' -> R'G'B', then the same 12-bit X'Y'Z' / ICT path
-// as color.comp. One invocation per container
-// pixel; pixels outside the active picture are black (letterbox / pillarbox).
+// as color.comp. One invocation per container pixel; pixels outside the active picture
+// are black (letterbox / pillarbox).
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
 
+layout(set = 0, binding = 0, std430) readonly buffer SrcBuf { uint v[]; } g_src;
+
 layout(push_constant) uniform PC {
-    uint64_t src;     // U8Buf or U16Buf (planar Y, Cb, Cr)
-    uint64_t lut;
-    uint64_t params;
-    uint64_t planes;
-    uint64_t xyz;
-    uint64_t lut3d;
     uint numPixels;
     uint width;
     uint activeSize;  // activeW | activeH << 16
     uint offset;      // ox | oy << 16
     uint fmt;         // bits | fullRange << 8 | chroma << 9 (0 left, 1 center, 2 topleft)
                       // | sx << 11 | sy << 12 (chroma subsampling) | rgb << 13 (planes G', B', R')
+    uint writeXyz;
     float crR, cbG, crG, cbB;
 };
 
@@ -28,8 +25,8 @@ layout(push_constant) uniform PC {
 
 uint g_bits;
 float sampleAt(uint i) {
-    if (g_bits > 8u) return float(U16Buf(src).v[i]);
-    return float(U8Buf(src).v[i]);
+    if (g_bits > 8u) return float((g_src.v[i >> 1] >> ((i & 1u) << 4)) & 0xFFFFu);
+    return float((g_src.v[i >> 2] >> ((i & 3u) << 3)) & 0xFFu);
 }
 
 void main() {
@@ -71,8 +68,5 @@ void main() {
             rgb = clamp(vec3(Yv + crR * V, Yv - cbG * U - crG * V, Yv + cbB * U), 0.0, 1.0);
         }
     }
-    g_cp = F32Buf(params);
-    g_eotf = F32Buf(lut);
-    g_lut3 = F32Buf(lut3d);
-    finishPixel(i, rgb, planes, xyz, numPixels);
+    finishPixel(i, rgb, writeXyz, numPixels);
 }

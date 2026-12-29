@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Vulkan decode slot (see core/decode_backend.h). The host has located every code-block's
-// bytes; here the frame's codestream and a table of block descriptors are copied to the
-// device, one invocation decodes each block into its place in the wavelet planes, and
-// the inverse wavelet and inverse color transform turn those into the picture, which is
-// copied back to host memory. One submission per frame, on the slot's own queue.
+// bytes; here the frame's codestream and a table of block descriptors are uploaded (or read
+// directly on unified memory), one invocation decodes each block into its place in the
+// wavelet planes, and the inverse wavelet and inverse color transform turn those into the
+// picture. Each slot owns its own descriptor pool and queue so slots overlap on the GPU.
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -26,15 +26,12 @@ enum DecodePipe { D_T1, D_ROWS, D_COLS, D_COLOR };
 
 // Push-constant blocks (must match the GLSL declarations).
 struct PcT1 {
-    uint64_t bytes, descs, planes, tables;
     uint32_t nbytes, ndesc, planeWords, stride;
 };
 struct PcIdwt {
-    uint64_t src, dst;
     uint32_t stride, planeSize, w, h;
 };
 struct PcColorOut {
-    uint64_t planes, dst;
     uint32_t stride, planeSize, w, h, shift;
 };
 
@@ -76,8 +73,7 @@ public:
 
         // The coded blocks, longest first, packed into subgroups of 32 by a byte budget: a
         // subgroup runs as long as its longest invocation, so a long block gets one to
-        // itself and short ones share. Slots left over are marked empty. Pack on the host
-        // first so the descriptor buffer is sized to the actual count instead of 32x.
+        // itself and short ones share. Slots left over are marked empty.
         order_.clear();
         for (int i : wanted_)
             if (blocks[i].passes && (size_t)blocks[i].offset + blocks[i].len <= size) order_.push_back(i);
@@ -115,17 +111,19 @@ public:
         begin();
         if (queries_) vkCmdResetQueryPool(cmd_, queries_, 0, TS_COUNT);
         stamp(TS_START);
-        VkBufferCopy cBytes{0, 0, (VkDeviceSize)((size + 3) & ~(size_t)3)};
-        vkCmdCopyBuffer(cmd_, hostBytes_.buf, bytes_.buf, 1, &cBytes);
-        if (n) {
-            VkBufferCopy cDescs{0, 0, (VkDeviceSize)n * sizeof(BlockDesc)};
-            vkCmdCopyBuffer(cmd_, hostDescs_.buf, descs_.buf, 1, &cDescs);
+        if (!d_.umaInput_) {
+            VkBufferCopy cBytes{0, 0, (VkDeviceSize)((size + 3) & ~(size_t)3)};
+            vkCmdCopyBuffer(cmd_, hostBytes_.buf, bytes_.buf, 1, &cBytes);
+            if (n) {
+                VkBufferCopy cDescs{0, 0, (VkDeviceSize)n * sizeof(BlockDesc)};
+                vkCmdCopyBuffer(cmd_, hostDescs_.buf, descs_.buf, 1, &cDescs);
+            }
         }
         vkCmdFillBuffer(cmd_, planesA_.buf, 0, (VkDeviceSize)npix * 12, 0);
         barrier();
         if (n) {
-            const PcT1 pc{bytes_.addr, descs_.addr, planesA_.addr, tables_.addr, (uint32_t)size, n, npix * 3, W};
-            dispatch(D_T1, pc, (n + 63) / 64);
+            const PcT1 pc{(uint32_t)size, n, npix * 3, W};
+            dispatch(D_T1, dsT1_, pc, (n + 63) / 64);
             barrier();
         }
         stamp(TS_T1);
@@ -139,24 +137,27 @@ public:
         }
         for (int l = L_.levels; l > s_.reduce; --l) {
             const uint32_t w = (uint32_t)ws_[l - 1], h = (uint32_t)hs_[l - 1];
-            const PcIdwt r{planesA_.addr, planesB_.addr, W, npix, w, h};
-            dispatch(D_ROWS, r, h, 3);
+            const PcIdwt r{W, npix, w, h};
+            dispatch(D_ROWS, dsAtoB_, r, h, 3);
             barrier();
-            const PcIdwt k{planesB_.addr, planesA_.addr, W, npix, w, h};
-            dispatch(D_COLS, k, (w + 31) / 32, (h + 63) / 64, 3);
+            const PcIdwt k{W, npix, w, h};
+            dispatch(D_COLS, dsBtoA_, k, (w + 31) / 32, (h + 63) / 64, 3);
             barrier();
         }
         if (!tapWavelet) stamp(TS_DWT);
-        const PcColorOut pc{planesA_.addr, out_.addr, W, npix, (uint32_t)outW_, (uint32_t)outH_, s_.highBits ? 4u : 0u};
-        dispatch(D_COLOR, pc, ((uint32_t)outW_ + 255) / 256, (uint32_t)outH_);
-        barrier();
+        const PcColorOut pc{W, npix, (uint32_t)outW_, (uint32_t)outH_, s_.highBits ? 4u : 0u};
+        dispatch(D_COLOR, dsColor_, pc, ((uint32_t)outW_ + 255) / 256, (uint32_t)outH_);
         const size_t outBytes = (size_t)outW_ * outH_ * 6;
-        VkBufferCopy cOut{0, 0, (VkDeviceSize)outBytes};
-        vkCmdCopyBuffer(cmd_, out_.buf, hostOut_.buf, 1, &cOut);
+        if (!d_.umaInput_) {
+            barrier();
+            VkBufferCopy cOut{0, 0, (VkDeviceSize)outBytes};
+            vkCmdCopyBuffer(cmd_, out_.buf, hostOut_.buf, 1, &cOut);
+        }
         VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
+        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
         if (!tapWavelet) stamp(TS_END);
         submitAndWait();
 
@@ -205,15 +206,20 @@ private:
             if (L_.bands[L_.cblks[i].band].res <= L_.levels - s_.reduce) wanted_.push_back(i);
         const size_t npix = (size_t)L_.width * L_.height;
         const size_t outBytes = (size_t)outW_ * outH_ * 6;
-        planesA_ = d_.createBuffer(npix * 12, 0, kDevLocal);
-        planesB_ = d_.createBuffer(npix * 12, 0, kDevLocal);
-        out_ = d_.createBuffer(outBytes + 64, 0, kDevLocal);
-        hostOut_ = d_.createBuffer(outBytes + 64, 0, kHostCached, kHostCoherent, false);
-        tables_ = d_.createBuffer(kT1dZcSize + kT1dScSize, 0, kDevLocal);
+        const uint32_t qFam = queue_->family;
+        planesA_ = d_.createBuffer(npix * 12, 0, kDevLocal, 0, true, qFam);
+        planesB_ = d_.createBuffer(npix * 12, 0, kDevLocal, 0, true, qFam);
+        if (d_.umaInput_) {
+            hostOut_ = d_.createBuffer(outBytes + 64, 0, kDevLocal | kHostCached, kDevLocal | kHostCoherent, true, qFam);
+        } else {
+            out_ = d_.createBuffer(outBytes + 64, 0, kDevLocal, 0, true, qFam);
+            hostOut_ = d_.createBuffer(outBytes + 64, 0, kHostCached, kHostCoherent, false, qFam);
+        }
+        tables_ = d_.createBuffer(kT1dZcSize + kT1dScSize, 0, kDevLocal, 0, true, qFam);
 
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        pci.queueFamilyIndex = d_.family_;
+        pci.queueFamilyIndex = qFam;
         VKCHECK(vkCreateCommandPool(d_.dev_, &pci, nullptr, &pool_));
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cai.commandPool = pool_;
@@ -228,6 +234,13 @@ private:
             qpci.queryCount = TS_COUNT;
             VKCHECK(vkCreateQueryPool(d_.dev_, &qpci, nullptr, &queries_));
         }
+
+        descPool_ = d_.createDescriptorPool(4, 10);
+        dsT1_ = d_.allocSet(descPool_, 4);
+        dsAtoB_ = d_.makeSet(descPool_, {&planesA_, &planesB_});
+        dsBtoA_ = d_.makeSet(descPool_, {&planesB_, &planesA_});
+        dsColor_ = d_.makeSet(descPool_, {&planesA_, d_.umaInput_ ? &hostOut_ : &out_});
+
         // A DCI frame is at most 250 Mbit/s over 24 frames (~1.3 MB); pre-size descriptors
         // for that plus subgroup padding so normal frames never reallocate during decode().
         const size_t padSlots = ((size_t)(1500000u / budget_) + 2u) * 32u;
@@ -248,20 +261,19 @@ private:
         const bool growBytes = bytes > capBytes_;
         const bool growDescs = ndesc > capDescs_;
         if (!growBytes && !growDescs) return;
-        std::unique_lock<std::shared_mutex> bdaLock;
-        if (d_.syncBdaDestroy_ && (bytes_.addr || descs_.addr)) {
-            bdaLock = std::unique_lock<std::shared_mutex>(d_.bdaMutex_);
-            d_.waitAllQueuesLocked();
-        } else if (bytes_.buf || descs_.buf) {
-            waitIdle();
-        }
+        if (hostBytes_.buf || bytes_.buf || hostDescs_.buf || descs_.buf) waitIdle();
+        const uint32_t qFam = queue_->family;
         if (growBytes) {
             d_.destroy(hostBytes_);
             d_.destroy(bytes_);
             capBytes_ = 0;
             const size_t cap = (bytes + bytes / 2 + 3) & ~(size_t)3;
-            hostBytes_ = d_.createBuffer(cap, 0, kHostCoherent, 0, false);
-            bytes_ = d_.createBuffer(cap, 0, kDevLocal);
+            if (d_.umaInput_) {
+                hostBytes_ = d_.createBuffer(cap, 0, kDevLocal | kHostCached, kDevLocal | kHostCoherent, true, qFam);
+            } else {
+                hostBytes_ = d_.createBuffer(cap, 0, kHostCoherent, 0, false, qFam);
+                bytes_ = d_.createBuffer(cap, 0, kDevLocal, 0, true, qFam);
+            }
             capBytes_ = cap;
         }
         if (growDescs) {
@@ -269,10 +281,18 @@ private:
             d_.destroy(descs_);
             capDescs_ = 0;
             const size_t cap = ndesc + ndesc / 2;
-            hostDescs_ = d_.createBuffer(cap * sizeof(BlockDesc), 0, kHostCoherent, 0, false);
-            descs_ = d_.createBuffer(cap * sizeof(BlockDesc), 0, kDevLocal);
+            if (d_.umaInput_) {
+                hostDescs_ = d_.createBuffer(cap * sizeof(BlockDesc), 0, kDevLocal | kHostCached, kDevLocal | kHostCoherent,
+                                             true, qFam);
+            } else {
+                hostDescs_ = d_.createBuffer(cap * sizeof(BlockDesc), 0, kHostCoherent, 0, false, qFam);
+                descs_ = d_.createBuffer(cap * sizeof(BlockDesc), 0, kDevLocal, 0, true, qFam);
+            }
             capDescs_ = cap;
         }
+        const Buffer& bBuf = d_.umaInput_ ? hostBytes_ : bytes_;
+        const Buffer& dBuf = d_.umaInput_ ? hostDescs_ : descs_;
+        d_.writeSet(dsT1_, {&bBuf, &dBuf, &planesA_, &tables_});
     }
 
     void begin() {
@@ -285,7 +305,6 @@ private:
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_;
-        auto bdaLock = d_.lockBdaUse();
         VKCHECK(vkResetFences(d_.dev_, 1, &fence_));
         {
             std::lock_guard<std::mutex> l(queue_->m);
@@ -308,10 +327,13 @@ private:
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0,
                              nullptr);
     }
-    template <typename PC> void dispatch(DecodePipe p, const PC& pc, uint32_t x, uint32_t y = 1, uint32_t z = 1) {
+    template <typename PC> void dispatch(DecodePipe p, VkDescriptorSet ds, const PC& pc, uint32_t x, uint32_t y = 1,
+                                         uint32_t z = 1) {
         static_assert(sizeof(PC) <= kPushSize, "push constants too large");
+        const VkPipelineLayout pl = d_.pipeLayouts_[d_.decodePipeBindings(p)];
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, d_.decodePipe(p));
-        vkCmdPushConstants(cmd_, d_.layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PC), &pc);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
+        vkCmdPushConstants(cmd_, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PC), &pc);
         vkCmdDispatch(cmd_, x, y, z);
     }
     void stamp(uint32_t which) {
@@ -319,7 +341,7 @@ private:
     }
     // Copies part of a device buffer to host memory (tests only: one submission each).
     void readBack(Buffer& b, VkDeviceSize offset, void* dst, size_t bytes) {
-        Buffer tmp = d_.createBuffer(bytes, 0, kHostCoherent, 0, false);
+        Buffer tmp = d_.createBuffer(bytes, 0, kHostCoherent, 0, false, queue_->family);
         begin();
         VkBufferCopy c{offset, 0, (VkDeviceSize)bytes};
         vkCmdCopyBuffer(cmd_, b.buf, tmp.buf, 1, &c);
@@ -331,9 +353,11 @@ private:
     void release() {
         waitIdle();
         if (queries_) vkDestroyQueryPool(d_.dev_, queries_, nullptr);
+        if (descPool_) vkDestroyDescriptorPool(d_.dev_, descPool_, nullptr);
         if (fence_) vkDestroyFence(d_.dev_, fence_, nullptr);
         if (pool_) vkDestroyCommandPool(d_.dev_, pool_, nullptr);
         queries_ = VK_NULL_HANDLE;
+        descPool_ = VK_NULL_HANDLE;
         fence_ = VK_NULL_HANDLE;
         pool_ = VK_NULL_HANDLE;
         d_.destroyBuffers({&planesA_, &planesB_, &out_, &hostOut_, &tables_, &hostBytes_, &bytes_, &hostDescs_, &descs_});
@@ -345,6 +369,9 @@ private:
     const DecodeSettings s_;
     VulkanDevice::Queue* queue_ = nullptr;
     VkCommandPool pool_ = VK_NULL_HANDLE;
+    VkDescriptorPool descPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet dsT1_ = VK_NULL_HANDLE, dsAtoB_ = VK_NULL_HANDLE, dsBtoA_ = VK_NULL_HANDLE,
+                    dsColor_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
     VkQueryPool queries_ = VK_NULL_HANDLE;
@@ -362,11 +389,12 @@ VkPipeline VulkanDevice::decodePipe(int which) {
     std::lock_guard<std::mutex> l(decodeMutex_);
     // None of the decoder's shaders uses subgroup operations. Each is made on first use.
     if (!decodePipes_[which]) {
+        const uint32_t binds = decodePipeBindings(which);
         switch (which) {
-        case D_T1: decodePipes_[which] = makePipe(dec_t1_spv, sizeof dec_t1_spv, false); break;
-        case D_ROWS: decodePipes_[which] = makePipe(dec_idwt_rows_spv, sizeof dec_idwt_rows_spv, false); break;
-        case D_COLS: decodePipes_[which] = makePipe(dec_idwt_cols_spv, sizeof dec_idwt_cols_spv, false); break;
-        default: decodePipes_[which] = makePipe(dec_color_spv, sizeof dec_color_spv, false); break;
+        case D_T1: decodePipes_[which] = makePipe(dec_t1_spv, sizeof dec_t1_spv, binds, false); break;
+        case D_ROWS: decodePipes_[which] = makePipe(dec_idwt_rows_spv, sizeof dec_idwt_rows_spv, binds, false); break;
+        case D_COLS: decodePipes_[which] = makePipe(dec_idwt_cols_spv, sizeof dec_idwt_cols_spv, binds, false); break;
+        default: decodePipes_[which] = makePipe(dec_color_spv, sizeof dec_color_spv, binds, false); break;
         }
     }
     return decodePipes_[which];

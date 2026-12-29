@@ -690,14 +690,17 @@ int gail_encoder_create(const gail_config* c, gail_encoder** encoder) {
                           cfg.max_mbps, fps, cfg.stereo ? " (per eye)" : "", po.limits.maxTotal, headerBytes);
             throw ApiError(GAIL_ERROR_INVALID, msg);
         }
-        po.slotsPerDevice = cfg.frames_in_flight > 0 ? cfg.frames_in_flight : (chosen == "cpu" ? kCpuSlots : 3);
+        po.slotsPerDevice = cfg.frames_in_flight > 0 ? cfg.frames_in_flight : 0;
         po.deviceMemoryLimit = cfg.max_device_memory;
         po.cpuFallback = cfg.backend == GAIL_BACKEND_AUTO;
         po.cpuThreads = cfg.cpu_threads;
         po.lowPriority = cfg.low_priority != 0;
         po.check = cfg.check != 0;
         po.cancel = &e->canceled;
-        e->src = std::make_unique<PushSource>(es.input, (size_t)po.slotsPerDevice * e->devices.size() + 1);
+        size_t totalSlots = 0;
+        for (const auto& d : e->devices)
+            totalSlots += (size_t)(cfg.frames_in_flight > 0 ? cfg.frames_in_flight : d->defaultSlots());
+        e->src = std::make_unique<PushSource>(es.input, totalSlots + 1);
         gail_encoder* raw = e.get();
         po.onError = [raw] { raw->src->abort(); };
         po.onLog = [raw](const std::string& m) { raw->log(GAIL_LOG_WARNING, "%s", m.c_str()); };

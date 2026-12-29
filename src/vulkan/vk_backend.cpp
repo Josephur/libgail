@@ -24,6 +24,7 @@
 #include "core/backend.h"
 #include "core/t1_ref.h"
 #include "kernels/color_params.h"
+#include "dwt_2d_spv.h"
 #include "dwt_cols_spv.h"
 #include "dwt_rows_spv.h"
 #include "quantize_spv.h"
@@ -59,8 +60,49 @@ VkInstance instance() {
         ci.enabledLayerCount = 1;
         ci.ppEnabledLayerNames = layers;
     }
+#ifdef VK_EXT_layer_settings
+    // Every compute pipeline here binds at most 10 storage buffers (well below Metal's
+    // 31 direct buffer slots). Telling MoltenVK to skip Metal argument buffers avoids
+    // indirect argument-buffer dereferences and lets it keep all dispatches of a frame
+    // in one Metal compute encoder. Other Vulkan drivers ignore settings for "MoltenVK",
+    // and setting MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS in the environment overrides this.
+    bool hasLayerSettings = false;
+    if (vkEnumerateInstanceExtensionProperties && !std::getenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS")) {
+        uint32_t n = 0;
+        if (vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr) == VK_SUCCESS && n > 0) {
+            std::vector<VkExtensionProperties> exts(n);
+            if (vkEnumerateInstanceExtensionProperties(nullptr, &n, exts.data()) == VK_SUCCESS) {
+                hasLayerSettings = std::any_of(exts.begin(), exts.end(), [](const VkExtensionProperties& e) {
+                    return std::strcmp(e.extensionName, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME) == 0;
+                });
+            }
+        }
+    }
+    const char* instExts[] = {VK_EXT_LAYER_SETTINGS_EXTENSION_NAME};
+    const VkBool32 kUseArgBufs = VK_FALSE;
+    VkLayerSettingEXT mvkArgBufs{"MoltenVK", "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS",
+                                 VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &kUseArgBufs};
+    VkLayerSettingsCreateInfoEXT layerSettings{VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT};
+    layerSettings.settingCount = 1;
+    layerSettings.pSettings = &mvkArgBufs;
+    if (hasLayerSettings) {
+        ci.pNext = &layerSettings;
+        ci.enabledExtensionCount = 1;
+        ci.ppEnabledExtensionNames = instExts;
+    }
+#endif
     VkInstance inst = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) {
+#ifdef VK_EXT_layer_settings
+        if (hasLayerSettings) {
+            ci.pNext = nullptr;
+            ci.enabledExtensionCount = 0;
+            ci.ppEnabledExtensionNames = nullptr;
+            if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) return VK_NULL_HANDLE;
+        } else
+#endif
+            return VK_NULL_HANDLE;
+    }
     if (!vkLoadInstance(inst)) return VK_NULL_HANDLE;  // a loader older than Vulkan 1.3
     g_instance = inst;
     unusable = false;
@@ -69,44 +111,35 @@ VkInstance instance() {
 
 // Push-constant blocks (must match the GLSL declarations).
 struct PcColor {
-    uint64_t rgb, lut, params, planes, xyz, lut3d;
-    uint32_t numPixels;
+    uint32_t numPixels, writeXyz;
 };
 struct PcColorYuv {
-    uint64_t src, lut, params, planes, xyz, lut3d;
-    uint32_t numPixels, width, active, offset, fmt;
+    uint32_t numPixels, width, active, offset, fmt, writeXyz;
     float crR, cbG, crG, cbB;
 };
 struct PcDwt {
-    uint64_t src, dst;
     uint32_t stride, planeSize, w, h;
 };
 struct PcQuant {
-    uint64_t planes, cblkTab, bandTab, coeffs;
     uint32_t numCblks, stride, planeSize;
 };
 struct PcT1cm {
-    uint64_t planes, cblkTab, info, passEnd, passDist, chunks, symbols, counters, bandTab, frameParams;
     uint32_t numCblks, symCapacity, maxPasses, stride, planeSize;
 };
 struct PcT1mq {
-    uint64_t info, passEnd, passLen, chunks, symbols, outBuf, counters, perm;
-    uint32_t numCblks, outCapacity;
+    uint32_t numCblks, outCapacity, soloCount, quadCount;
 };
 struct PcOrder {
-    uint64_t info, passEnd, perm;
     uint32_t numCblks;
 };
 struct PcScan {
-    uint64_t info, offsets;
     uint32_t numCblks;
 };
 struct PcCompact {
-    uint64_t info, offsets, src, passLen, passDist, hostInfo, hostPass, hostData;
     uint32_t numCblks, dataCapacity, passCapacity;
 };
 
-enum Pipe { P_COLOR, P_COLOR_YUV, P_ROWS, P_COLS, P_QUANT, P_T1CM, P_T1MQ, P_SCAN, P_COMPACT, P_ORDER, P_COUNT };
+enum Pipe { P_COLOR, P_COLOR_YUV, P_DWT2D, P_ROWS, P_COLS, P_QUANT, P_T1CM, P_T1MQ, P_SCAN, P_COMPACT, P_ORDER, P_COUNT };
 
 static_assert(P_COUNT <= VulkanDevice::kMaxPipes, "more encoder pipelines than the device has room for");
 
@@ -119,13 +152,15 @@ struct SlotSizes {
     size_t npix = 0, n = 0, bands = 0, inBytes = 0, symCap = 0, outCap = 0, passCap = 0, dataCap = 0, lut3d = 0;
     // allocation granularity assumed for the estimate
     static size_t page(size_t b) { return (b + (2u << 20) - 1) & ~(size_t)((2u << 20) - 1); }
-    size_t deviceBytes(bool includeHostCoherent, bool includeHostCached) const {
-        const size_t sizes[] = {(inBytes + 3) & ~(size_t)3, 65536 * 4, CP_COUNT * 4, lut3d,       npix * 12,
+    size_t deviceBytes(bool includeHostCoherent, bool includeHostCached, bool umaInput) const {
+        const size_t sizes[] = {umaInput ? (size_t)0 : ((inBytes + 3) & ~(size_t)3),
+                                65536 * 4,   CP_COUNT * 4, lut3d,       npix * 12,
                                 npix * 12,   n * kCblkArea * 4, n * 16,       bands * 16,  n * 16,      passCap * 4,
                                 passCap * 4, passCap * 4,       n * 2 * 24 * 4, symCap,    outCap,      64,
                                 (n + 1) * 8, n * 4,             npix * 6 + 64};
         size_t total = 0;
-        for (size_t b : sizes) total += page(b);
+        for (size_t b : sizes)
+            if (b) total += page(b);
         if (includeHostCoherent) {
             for (size_t b : {inBytes, (size_t)64}) total += page(b);
         }
@@ -169,6 +204,8 @@ private:
         const uint32_t qi = d.nextQueue_.fetch_add(1);
         queue_ = &d.queues_[qi % d.queues_.size()];
         xferQueue_ = d.xferQueues_.empty() ? queue_ : &d.xferQueues_[qi % d.xferQueues_.size()];
+        const uint32_t qFam = queue_->family;
+        const uint32_t xFam = xferQueue_->family;
         const SlotSizes z = slotSizes(L, s);
         const size_t npix = z.npix;
         n_ = (uint32_t)z.n;
@@ -177,39 +214,48 @@ private:
         passCap_ = z.passCap;
         dataCap_ = z.dataCap;
         inBytes_ = z.inBytes;
-        staging_ = d.createBuffer(inBytes_, 0, kHostCoherent, 0, false);
-        rgb_ = d.createBuffer((inBytes_ + 3) & ~3ull, 0, kDevLocal);
-        lut_ = d.createBuffer(65536 * 4, 0, kDevLocal);
-        params_ = d.createBuffer(CP_COUNT * 4, 0, kDevLocal);
-        lut3d_ = d.createBuffer(z.lut3d, 0, kDevLocal);
-        frameParams_ = d.createBuffer(64, 0, kHostCoherent);
-        planesA_ = d.createBuffer(npix * 3 * 4, 0, kDevLocal);
-        planesB_ = d.createBuffer(npix * 3 * 4, 0, kDevLocal);
-        coeffs_ = d.createBuffer((size_t)n_ * kCblkArea * 4, 0, kDevLocal);
-        cblkTab_ = d.createBuffer((size_t)n_ * 16, 0, kDevLocal);
-        bandTab_ = d.createBuffer(L.bands.size() * 16, 0, kDevLocal);
-        info_ = d.createBuffer((size_t)n_ * 16, 0, kDevLocal);
-        passEnd_ = d.createBuffer(passCap_ * 4, 0, kDevLocal);
-        passDist_ = d.createBuffer(passCap_ * 4, 0, kDevLocal);
-        passLen_ = d.createBuffer(passCap_ * 4, 0, kDevLocal);
-        chunks_ = d.createBuffer((size_t)n_ * 2 * 24 * 4, 0, kDevLocal);
-        symbols_ = d.createBuffer(symCap_, 0, kDevLocal);
-        out_ = d.createBuffer(outCap_, 0, kDevLocal);
-        counters_ = d.createBuffer(64, 0, kDevLocal);
-        offsets_ = d.createBuffer(((size_t)n_ + 1) * 8, 0, kDevLocal);
-        perm_ = d.createBuffer((size_t)n_ * 4, 0, kDevLocal);
-        xyz_ = d.createBuffer(npix * 6 + 64, 0, kDevLocal);
-        hostInfo_ = d.createBuffer((size_t)n_ * 20, 0, kHostCached, kHostCoherent);
-        hostPass_ = d.createBuffer(passCap_ * 8, 0, kHostCached, kHostCoherent);
-        hostData_ = d.createBuffer(dataCap_, 0, kHostCached, kHostCoherent);
-        hostSmall_ = d.createBuffer(128, 0, kHostCached, kHostCoherent, false);
+        const size_t inAlloc = (inBytes_ + 3) & ~3ull;
+        if (d.umaInput_) {
+            // Unified memory (e.g. Apple Silicon): the GPU reads the host-written input
+            // buffer directly with no staging copy or transfer semaphore.
+            staging_ = d.createBuffer(inAlloc, 0, kDevLocal | kHostCached, kDevLocal | kHostCoherent, true, qFam, qFam);
+        } else {
+            staging_ = d.createBuffer(inBytes_, 0, kHostCoherent, 0, false, qFam, xFam);
+            rgb_ = d.createBuffer(inAlloc, 0, kDevLocal, 0, true, qFam, xFam);
+        }
+        lut_ = d.createBuffer(65536 * 4, 0, kDevLocal, 0, true, qFam);
+        params_ = d.createBuffer(CP_COUNT * 4, 0, kDevLocal, 0, true, qFam);
+        lut3d_ = d.createBuffer(z.lut3d, 0, kDevLocal, 0, true, qFam);
+        frameParams_ = d.createBuffer(64, 0, kHostCoherent, 0, true, qFam);
+        planesA_ = d.createBuffer(npix * 3 * 4, 0, kDevLocal, 0, true, qFam);
+        planesB_ = d.createBuffer(npix * 3 * 4, 0, kDevLocal, 0, true, qFam);
+        coeffs_ = d.createBuffer((size_t)n_ * kCblkArea * 4, 0, kDevLocal, 0, true, qFam);
+        cblkTab_ = d.createBuffer((size_t)n_ * 16, 0, kDevLocal, 0, true, qFam);
+        bandTab_ = d.createBuffer(L.bands.size() * 16, 0, kDevLocal, 0, true, qFam);
+        info_ = d.createBuffer((size_t)n_ * 16, 0, kDevLocal, 0, true, qFam);
+        passEnd_ = d.createBuffer(passCap_ * 4, 0, kDevLocal, 0, true, qFam);
+        passDist_ = d.createBuffer(passCap_ * 4, 0, kDevLocal, 0, true, qFam);
+        passLen_ = d.createBuffer(passCap_ * 4, 0, kDevLocal, 0, true, qFam);
+        chunks_ = d.createBuffer((size_t)n_ * 2 * 24 * 4, 0, kDevLocal, 0, true, qFam);
+        symbols_ = d.createBuffer(symCap_, 0, kDevLocal, 0, true, qFam);
+        out_ = d.createBuffer(outCap_, 0, kDevLocal, 0, true, qFam);
+        counters_ = d.createBuffer(64, 0, kDevLocal, 0, true, qFam);
+        offsets_ = d.createBuffer(((size_t)n_ + 1) * 8, 0, kDevLocal, 0, true, qFam);
+        perm_ = d.createBuffer((size_t)n_ * 4, 0, kDevLocal, 0, true, qFam);
+        xyz_ = d.createBuffer(npix * 6 + 64, 0, kDevLocal, 0, true, qFam);
+        hostInfo_ = d.createBuffer((size_t)n_ * 20, 0, kHostCached, kHostCoherent, true, qFam);
+        hostPass_ = d.createBuffer(passCap_ * 8, 0, kHostCached, kHostCoherent, true, qFam);
+        hostData_ = d.createBuffer(dataCap_, 0, kHostCached, kHostCoherent, true, qFam);
+        hostSmall_ = d.createBuffer(128, 0, kHostCached, kHostCoherent, false, qFam);
         setSlopeThreshold(0.0);
 
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        pci.queueFamilyIndex = d.family_;
+        pci.queueFamilyIndex = qFam;
         VKCHECK(vkCreateCommandPool(d.dev_, &pci, nullptr, &pool_));
-        pci.queueFamilyIndex = d.xferFamily_;
-        VKCHECK(vkCreateCommandPool(d.dev_, &pci, nullptr, &xferPool_));
+        if (!d.umaInput_) {
+            pci.queueFamilyIndex = xFam;
+            VKCHECK(vkCreateCommandPool(d.dev_, &pci, nullptr, &xferPool_));
+        }
         uploadStatic();
 
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -220,20 +266,42 @@ private:
         VKCHECK(vkAllocateCommandBuffers(d.dev_, &cai, cbs));
         cmd_ = cbs[0];
         cmdDebug_ = cbs[1];
-        cai.commandPool = xferPool_;
-        cai.commandBufferCount = 1;
-        VKCHECK(vkAllocateCommandBuffers(d.dev_, &cai, &cmdUpload_));
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VKCHECK(vkCreateFence(d.dev_, &fci, nullptr, &fence_));
-        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        VKCHECK(vkCreateSemaphore(d.dev_, &sci, nullptr, &uploaded_));
+        if (!d.umaInput_) {
+            cai.commandPool = xferPool_;
+            cai.commandBufferCount = 1;
+            VKCHECK(vkAllocateCommandBuffers(d.dev_, &cai, &cmdUpload_));
+            VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            VKCHECK(vkCreateSemaphore(d.dev_, &sci, nullptr, &uploaded_));
+            recordUpload(cmdUpload_);
+        }
         if (d.timestamps_) {
             VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
             qpci.queryCount = TS_COUNT;
             VKCHECK(vkCreateQueryPool(d.dev_, &qpci, nullptr, &queries_));
         }
-        recordUpload(cmdUpload_);
+
+        // One private descriptor pool per slot so drivers that back pools with a shared
+        // argument buffer (MoltenVK) never alias resources across slots in flight.
+        descPool_ = d.createDescriptorPool(9, 45);
+        const bool fuseL0 = L.levels > 0 && L.width >= 2 && L.height >= 2;
+        const Buffer& inBuf = d.umaInput_ ? staging_ : rgb_;
+        const Buffer& colorOutBuf = fuseL0 ? planesB_ : planesA_;
+        dsColor_ = d.makeSet(descPool_, {&inBuf, &lut_, &params_, &colorOutBuf, &xyz_, &lut3d_});
+        dsAtoB_ = d.makeSet(descPool_, {&planesA_, &planesB_});
+        dsBtoA_ = d.makeSet(descPool_, {&planesB_, &planesA_});
+        dsQuant_ = d.makeSet(descPool_, {&planesA_, &cblkTab_, &bandTab_, &coeffs_});
+        dsT1cm_ = d.makeSet(descPool_,
+                            {&planesA_, &cblkTab_, &info_, &passEnd_, &passDist_, &chunks_, &symbols_, &counters_,
+                             &bandTab_, &frameParams_});
+        dsOrder_ = d.makeSet(descPool_, {&info_, &passEnd_, &perm_});
+        dsT1mq_ = d.makeSet(descPool_, {&info_, &passEnd_, &passLen_, &chunks_, &symbols_, &out_, &counters_, &perm_});
+        dsScan_ = d.makeSet(descPool_, {&info_, &offsets_});
+        dsCompact_ =
+            d.makeSet(descPool_, {&info_, &offsets_, &out_, &passLen_, &passDist_, &hostInfo_, &hostPass_, &hostData_});
+
         record(cmd_, false);
         record(cmdDebug_, true);
     }
@@ -253,11 +321,13 @@ private:
         if (queries_) vkDestroyQueryPool(d_.dev_, queries_, nullptr);
         for (VkEvent e : events_) vkDestroyEvent(d_.dev_, e, nullptr);
         events_.clear();
+        if (descPool_) vkDestroyDescriptorPool(d_.dev_, descPool_, nullptr);
         if (uploaded_) vkDestroySemaphore(d_.dev_, uploaded_, nullptr);
         if (fence_) vkDestroyFence(d_.dev_, fence_, nullptr);
         if (pool_) vkDestroyCommandPool(d_.dev_, pool_, nullptr);
         if (xferPool_) vkDestroyCommandPool(d_.dev_, xferPool_, nullptr);
         queries_ = VK_NULL_HANDLE;
+        descPool_ = VK_NULL_HANDLE;
         uploaded_ = VK_NULL_HANDLE;
         fence_ = VK_NULL_HANDLE;
         pool_ = xferPool_ = VK_NULL_HANDLE;
@@ -324,7 +394,18 @@ public:
 
 private:
     void submitAndWait(VkCommandBuffer cb) {
-        auto bdaLock = d_.lockBdaUse();
+        if (d_.umaInput_) {
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cb;
+            {
+                std::lock_guard<std::mutex> l(queue_->m);
+                VKCHECK(vkQueueSubmit(queue_->q, 1, &si, fence_));
+            }
+            VKCHECK(vkWaitForFences(d_.dev_, 1, &fence_, VK_TRUE, UINT64_MAX));
+            VKCHECK(vkResetFences(d_.dev_, 1, &fence_));
+            return;
+        }
         VkSubmitInfo up{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         up.commandBufferCount = 1;
         up.pCommandBuffers = &cmdUpload_;
@@ -351,7 +432,7 @@ private:
 
     // One-off transfer through a temporary host-visible buffer.
     void transfer(Buffer& devBuf, const void* src, void* dst, size_t bytes) {
-        Buffer tmp = d_.createBuffer(bytes, 0, kHostCached, kHostCoherent, false);
+        Buffer tmp = d_.createBuffer(bytes, 0, kHostCached, kHostCoherent, false, queue_->family);
         if (src) std::memcpy(tmp.map, src, bytes);
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cai.commandPool = pool_;
@@ -373,13 +454,10 @@ private:
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
         {
-            auto bdaLock = d_.lockBdaUse();
-            {
-                std::lock_guard<std::mutex> l(queue_->m);
-                VKCHECK(vkQueueSubmit(queue_->q, 1, &si, f));
-            }
-            vkWaitForFences(d_.dev_, 1, &f, VK_TRUE, UINT64_MAX);
+            std::lock_guard<std::mutex> l(queue_->m);
+            VKCHECK(vkQueueSubmit(queue_->q, 1, &si, f));
         }
+        vkWaitForFences(d_.dev_, 1, &f, VK_TRUE, UINT64_MAX);
         vkDestroyFence(d_.dev_, f, nullptr);
         vkFreeCommandBuffers(d_.dev_, cai.commandPool, 1, &cb);
         if (dst) std::memcpy(dst, tmp.map, bytes);
@@ -452,11 +530,13 @@ private:
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr,
                              0, nullptr);
     }
-    template <typename PC> void dispatch(VkCommandBuffer cb, Pipe p, const PC& pc, uint32_t x, uint32_t y = 1,
-                                         uint32_t z = 1) {
+    template <typename PC> void dispatch(VkCommandBuffer cb, Pipe p, VkDescriptorSet ds, const PC& pc, uint32_t x,
+                                         uint32_t y = 1, uint32_t z = 1) {
         static_assert(sizeof(PC) <= kPushSize, "push constants too large");
+        const VkPipelineLayout pl = d_.pipeLayouts_[d_.pipeBindings_[p]];
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d_.pipes_[p]);
-        vkCmdPushConstants(cb, d_.layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PC), &pc);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
+        vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PC), &pc);
         vkCmdDispatch(cb, x, y, z);
     }
     void stamp(VkCommandBuffer cb, Stamp s) {
@@ -484,28 +564,39 @@ private:
         stamp(cb, TS_UPLOAD);
 
         const FrameFormat& in = s_.input;
+        // Level 0 uses the fused 2D DWT (planesB -> planesA) when the frame is at least 2x2,
+        // so color writes to planesB in that case and level 0 lands all four subbands directly
+        // in planesA without an intermediate full-frame round-trip.
+        const bool fuseL0 = L_.levels > 0 && W >= 2 && H >= 2;
         if (in.kind == FrameFormat::Kind::Planar) {
-            PcColorYuv py{rgb_.addr, lut_.addr, params_.addr, planesA_.addr, debug ? xyz_.addr : 0, lut3d_.addr, npix, W,
+            PcColorYuv py{npix, W,
                           (uint32_t)in.activeW | ((uint32_t)in.activeH << 16), (uint32_t)in.ox | ((uint32_t)in.oy << 16),
                           (uint32_t)in.bits | (in.fullRange ? 256u : 0u) | ((uint32_t)in.chroma << 9) |
-                              ((uint32_t)in.sx << 11) | ((uint32_t)in.sy << 12) | (in.rgb ? 1u << 13 : 0u)};
+                              ((uint32_t)in.sx << 11) | ((uint32_t)in.sy << 12) | (in.rgb ? 1u << 13 : 0u),
+                          debug ? 1u : 0u};
             in.matrix(py.crR, py.cbG, py.crG, py.cbB);
-            dispatch(cb, P_COLOR_YUV, py, (npix + 255) / 256);
+            dispatch(cb, P_COLOR_YUV, dsColor_, py, (npix + 255) / 256);
         } else {
-            PcColor pc{rgb_.addr, lut_.addr, params_.addr, planesA_.addr, debug ? xyz_.addr : 0, lut3d_.addr, npix};
-            dispatch(cb, P_COLOR, pc, (npix + 255) / 256);
+            PcColor pc{npix, debug ? 1u : 0u};
+            dispatch(cb, P_COLOR, dsColor_, pc, (npix + 255) / 256);
         }
         stageSync(cb);
         stamp(cb, TS_COLOR);
 
         uint32_t w = W, h = H;
         for (int l = 0; l < L_.levels; ++l) {
-            PcDwt r{planesA_.addr, planesB_.addr, W, npix, w, h};
-            dispatch(cb, P_ROWS, r, h, 3);
-            stageSync(cb);
-            PcDwt k{planesB_.addr, planesA_.addr, W, npix, w, h};
-            dispatch(cb, P_COLS, k, (w + 31) / 32, (h + 63) / 64, 3);
-            stageSync(cb);
+            if (l == 0 && fuseL0) {
+                PcDwt d2{W, npix, w, h};
+                dispatch(cb, P_DWT2D, dsBtoA_, d2, (w + 63) / 64, (h + 63) / 64, 3);
+                stageSync(cb);
+            } else {
+                PcDwt r{W, npix, w, h};
+                dispatch(cb, P_ROWS, dsAtoB_, r, h, 3);
+                stageSync(cb);
+                PcDwt k{W, npix, w, h};
+                dispatch(cb, P_COLS, dsBtoA_, k, (w + 31) / 32, (h + 63) / 64, 3);
+                stageSync(cb);
+            }
             w = (w + 1) / 2;
             h = (h + 1) / 2;
         }
@@ -514,34 +605,33 @@ private:
         // Tier-1 quantizes each block itself; the coefficient buffer is only filled for the
         // debug taps (and by the CPU fallback).
         if (debug) {
-            dispatch(cb, P_QUANT, quantPc(), n_ * kCblkArea / 256);
+            dispatch(cb, P_QUANT, dsQuant_, quantPc(), n_ * kCblkArea / 256);
             stageSync(cb);
         }
         stamp(cb, TS_QUANT);
 
-        PcT1cm cm{planesA_.addr, cblkTab_.addr,     info_.addr,           passEnd_.addr, passDist_.addr,
-                  chunks_.addr,  symbols_.addr,     counters_.addr,       bandTab_.addr, frameParams_.addr,
-                  n_,            (uint32_t)symCap_, (uint32_t)kMaxPasses, W,             npix};
-        dispatch(cb, P_T1CM, cm, (n_ + 3) / 4);
+        PcT1cm cm{n_, (uint32_t)symCap_, (uint32_t)kMaxPasses, W, npix};
+        dispatch(cb, P_T1CM, dsT1cm_, cm, n_);
         stageSync(cb);
         stamp(cb, TS_T1CM);
 
-        PcOrder po{info_.addr, passEnd_.addr, perm_.addr, n_};
-        dispatch(cb, P_ORDER, po, 1);
+        PcOrder po{n_};
+        dispatch(cb, P_ORDER, dsOrder_, po, 1);
         stageSync(cb);
-        PcT1mq mq{info_.addr, passEnd_.addr,  passLen_.addr, chunks_.addr, symbols_.addr,
-                  out_.addr,  counters_.addr, perm_.addr,    n_,           (uint32_t)outCap_};
-        dispatch(cb, P_T1MQ, mq, (n_ + 63) / 64);
+        const uint32_t soloCount = std::min<uint32_t>(n_, 4u);
+        const uint32_t quadCount = std::min<uint32_t>(n_ - soloCount, 32u);
+        const uint32_t restCount = n_ - soloCount - quadCount;
+        const uint32_t mqWgs = soloCount + (quadCount + 3u) / 4u + (restCount + 31u) / 32u;
+        PcT1mq mq{n_, (uint32_t)outCap_, soloCount, quadCount};
+        dispatch(cb, P_T1MQ, dsT1mq_, mq, mqWgs);
         stageSync(cb);
         stamp(cb, TS_T1MQ);
 
-        PcScan sc{info_.addr, offsets_.addr, n_};
-        dispatch(cb, P_SCAN, sc, 1);
+        PcScan sc{n_};
+        dispatch(cb, P_SCAN, dsScan_, sc, 1);
         stageSync(cb);
-        PcCompact cp{info_.addr,     offsets_.addr,  out_.addr,       passLen_.addr, passDist_.addr,
-                     hostInfo_.addr, hostPass_.addr, hostData_.addr,  n_,            (uint32_t)dataCap_,
-                     (uint32_t)passCap_};
-        dispatch(cb, P_COMPACT, cp, n_);
+        PcCompact cp{n_, (uint32_t)dataCap_, (uint32_t)passCap_};
+        dispatch(cb, P_COMPACT, dsCompact_, cp, n_);
         stageSync(cb);
         VkBufferCopy c1{0, 0, 64};
         vkCmdCopyBuffer(cb, counters_.buf, hostSmall_.buf, 1, &c1);
@@ -579,10 +669,7 @@ private:
         for (double v : d) tm.gpu += v;
     }
 
-    PcQuant quantPc() const {
-        return PcQuant{planesA_.addr, cblkTab_.addr, bandTab_.addr, coeffs_.addr, n_, (uint32_t)L_.width,
-                       (uint32_t)(L_.width * L_.height)};
-    }
+    PcQuant quantPc() const { return PcQuant{n_, (uint32_t)L_.width, (uint32_t)(L_.width * L_.height)}; }
     // Fills the coefficient buffer from the wavelet planes of the last frame (one-off).
     void runQuant() {
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -594,7 +681,7 @@ private:
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         VKCHECK(vkBeginCommandBuffer(cb, &bi));
-        dispatch(cb, P_QUANT, quantPc(), n_ * kCblkArea / 256);
+        dispatch(cb, P_QUANT, dsQuant_, quantPc(), n_ * kCblkArea / 256);
         barrier(cb);
         VKCHECK(vkEndCommandBuffer(cb));
         VkFence f;
@@ -604,13 +691,10 @@ private:
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
         {
-            auto bdaLock = d_.lockBdaUse();
-            {
-                std::lock_guard<std::mutex> l(queue_->m);
-                VKCHECK(vkQueueSubmit(queue_->q, 1, &si, f));
-            }
-            vkWaitForFences(d_.dev_, 1, &f, VK_TRUE, UINT64_MAX);
+            std::lock_guard<std::mutex> l(queue_->m);
+            VKCHECK(vkQueueSubmit(queue_->q, 1, &si, f));
         }
+        vkWaitForFences(d_.dev_, 1, &f, VK_TRUE, UINT64_MAX);
         vkDestroyFence(d_.dev_, f, nullptr);
         vkFreeCommandBuffers(d_.dev_, pool_, 1, &cb);
     }
@@ -647,6 +731,10 @@ private:
         passEnd_, passDist_, passLen_, chunks_, symbols_, out_, counters_, offsets_, perm_, xyz_, hostInfo_, hostPass_,
         hostData_, hostSmall_;
     VkCommandPool pool_ = VK_NULL_HANDLE, xferPool_ = VK_NULL_HANDLE;
+    VkDescriptorPool descPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet dsColor_ = VK_NULL_HANDLE, dsAtoB_ = VK_NULL_HANDLE, dsBtoA_ = VK_NULL_HANDLE,
+                    dsQuant_ = VK_NULL_HANDLE, dsT1cm_ = VK_NULL_HANDLE, dsOrder_ = VK_NULL_HANDLE,
+                    dsT1mq_ = VK_NULL_HANDLE, dsScan_ = VK_NULL_HANDLE, dsCompact_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE, cmdDebug_ = VK_NULL_HANDLE, cmdUpload_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
     VkSemaphore uploaded_ = VK_NULL_HANDLE;
@@ -695,7 +783,6 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice phys, const Logger& log) : phys_(phy
     p2.pNext = &dp;
     vkGetPhysicalDeviceProperties2(phys, &p2);
     driverId_ = (uint32_t)dp.driverID;
-    syncBdaDestroy_ = (dp.driverID == VK_DRIVER_ID_MOLTENVK);
     flushFreeOnRelease_ = (driverId_ == kDriverIdMesaKosmicKrisp);
     const VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
                                         VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
@@ -743,26 +830,60 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice phys, const Logger& log) : phys_(phy
             break;
         }
 
-    // Several queues per family: each frame slot submits to its own queue, so the
-    // stage barriers of one frame do not serialize against other frames and their
-    // kernels overlap on the GPU (hiding the serial MQ tail and small dispatches).
-    // Measured with 4 frames in flight (1 / 2 / 8 queues): RTX 5060 Ti 4K 75 / 97 / 95
-    // fps, 2K 132 / 205 / 232 fps; RTX 3090 2K 134 / 184 / 217 fps, but 4K 101 / 87 / 82
-    // fps (frames contend there; CUDA is the backend of choice on NVIDIA anyway).
-    // GAIL_VK_QUEUES overrides.
-    uint32_t wantQueues = 8;
+    // Several queues: each frame slot submits to its own queue, so the stage barriers of
+    // one frame do not serialize against other frames and their kernels overlap on the GPU
+    // (hiding the serial MQ tail and small dispatches). Drivers such as MoltenVK expose
+    // one queue per family across several identical compute-capable families (each backed
+    // by its own Metal command queue); on MoltenVK a single Metal command queue still
+    // overlaps adjacent command buffers without letting two 4K working sets thrash the
+    // shared cache at once, so default to 1 queue there. GAIL_VK_QUEUES overrides.
+    uint32_t wantQueues = driverId_ == VK_DRIVER_ID_MOLTENVK ? 1u : 8u;
     if (const char* q = std::getenv("GAIL_VK_QUEUES")) wantQueues = (uint32_t)std::max(1, std::atoi(q));
-    numQueues_ = std::min<uint32_t>(qf[family_].queueCount, std::min<uint32_t>(wantQueues, 8));
+    wantQueues = std::min<uint32_t>(wantQueues, 8);
+    struct FamReq {
+        uint32_t fam;
+        uint32_t count;
+    };
+    std::vector<FamReq> computeFams;
+    uint32_t totalCompute = std::min<uint32_t>(qf[family_].queueCount, wantQueues);
+    computeFams.push_back({family_, totalCompute});
+    if (totalCompute < wantQueues) {
+        for (uint32_t i = 0; i < nq && totalCompute < wantQueues; ++i) {
+            if (i == family_ || (xferFamily_ != family_ && i == xferFamily_)) continue;
+            if (!(qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) || qf[i].queueCount == 0) continue;
+            if (timestamps_ && qf[i].timestampValidBits != timestampValidBits_) continue;
+            const uint32_t take = std::min<uint32_t>(qf[i].queueCount, wantQueues - totalCompute);
+            computeFams.push_back({i, take});
+            totalCompute += take;
+        }
+    }
+    numQueues_ = totalCompute;
+    numComputeFamilies_ = (uint32_t)computeFams.size();
     numXfer_ = xferFamily_ == family_ ? numQueues_ : std::min<uint32_t>(qf[xferFamily_].queueCount, numQueues_);
+    // Unified memory with no dedicated DMA engine (e.g. Apple Silicon): a buffer that is
+    // both device-local and host-cached can be read straight by the color shader without
+    // a RAM-to-RAM staging copy or transfer semaphore.
+    umaInput_ = (xferFamily_ == family_) &&
+                (findType(~0u, kDevLocal | kHostCached) != UINT32_MAX) &&
+                !std::getenv("GAIL_VK_NO_UMA");
+
     std::vector<float> prio(8, 1.0f);
-    VkDeviceQueueCreateInfo qcis[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO},
-                                       {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
-    qcis[0].queueFamilyIndex = family_;
-    qcis[0].queueCount = numQueues_;
-    qcis[0].pQueuePriorities = prio.data();
-    qcis[1].queueFamilyIndex = xferFamily_;
-    qcis[1].queueCount = numXfer_;
-    qcis[1].pQueuePriorities = prio.data();
+    std::vector<VkDeviceQueueCreateInfo> qcis;
+    qcis.reserve(computeFams.size() + 1);
+    for (const FamReq& fr : computeFams) {
+        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        qci.queueFamilyIndex = fr.fam;
+        qci.queueCount = fr.count;
+        qci.pQueuePriorities = prio.data();
+        qcis.push_back(qci);
+    }
+    if (xferFamily_ != family_) {
+        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        qci.queueFamilyIndex = xferFamily_;
+        qci.queueCount = numXfer_;
+        qci.pQueuePriorities = prio.data();
+        qcis.push_back(qci);
+    }
 
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     f13.synchronization2 = VK_TRUE;
@@ -770,7 +891,6 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice phys, const Logger& log) : phys_(phy
     f13.computeFullSubgroups = forceSubgroup32_;
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     f12.pNext = &f13;
-    f12.bufferDeviceAddress = VK_TRUE;
     f12.storageBuffer8BitAccess = VK_TRUE;
     f12.shaderInt8 = VK_TRUE;
     f12.timelineSemaphore = VK_TRUE;
@@ -795,37 +915,41 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice phys, const Logger& log) : phys_(phy
 
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &f2;
-    dci.queueCreateInfoCount = xferFamily_ != family_ ? 2 : 1;
-    dci.pQueueCreateInfos = qcis;
+    dci.queueCreateInfoCount = (uint32_t)qcis.size();
+    dci.pQueueCreateInfos = qcis.data();
     dci.enabledExtensionCount = budgetExt_ ? 1 : 0;
     dci.ppEnabledExtensionNames = devExts;
     VKCHECK(vkCreateDevice(phys, &dci, nullptr, &dev_));
-    for (uint32_t i = 0; i < numQueues_; ++i) {
-        queues_.push_back({});
-        vkGetDeviceQueue(dev_, family_, i, &queues_.back().q);
+    for (const FamReq& fr : computeFams) {
+        for (uint32_t i = 0; i < fr.count; ++i) {
+            queues_.push_back({});
+            queues_.back().family = fr.fam;
+            vkGetDeviceQueue(dev_, fr.fam, i, &queues_.back().q);
+        }
     }
     if (xferFamily_ != family_) {
         for (uint32_t i = 0; i < numXfer_; ++i) {
             xferQueues_.push_back({});
+            xferQueues_.back().family = xferFamily_;
             vkGetDeviceQueue(dev_, xferFamily_, i, &xferQueues_.back().q);
         }
     }
 
-    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushSize};
-    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    plci.pushConstantRangeCount = 1;
-    plci.pPushConstantRanges = &pcr;
-    VKCHECK(vkCreatePipelineLayout(dev_, &plci, nullptr, &layout_));
-    pipes_[P_COLOR] = makePipe(color_spv, sizeof color_spv, false);
-    pipes_[P_COLOR_YUV] = makePipe(color_yuv_spv, sizeof color_yuv_spv, false);
-    pipes_[P_ROWS] = makePipe(dwt_rows_spv, sizeof dwt_rows_spv, false);
-    pipes_[P_COLS] = makePipe(dwt_cols_spv, sizeof dwt_cols_spv, false);
-    pipes_[P_QUANT] = makePipe(quantize_spv, sizeof quantize_spv, false);
-    pipes_[P_T1CM] = makePipe(t1_cm_spv, sizeof t1_cm_spv, true);
-    pipes_[P_T1MQ] = makePipe(t1_mq_spv, sizeof t1_mq_spv, false);
-    pipes_[P_SCAN] = makePipe(scan_spv, sizeof scan_spv, false);
-    pipes_[P_COMPACT] = makePipe(compact_spv, sizeof compact_spv, false);
-    pipes_[P_ORDER] = makePipe(order_spv, sizeof order_spv, false);
+    auto addPipe = [&](Pipe p, const uint32_t* code, size_t size, uint32_t binds, bool sg32) {
+        pipeBindings_[p] = binds;
+        pipes_[p] = makePipe(code, size, binds, sg32);
+    };
+    addPipe(P_COLOR, color_spv, sizeof color_spv, 6, false);
+    addPipe(P_COLOR_YUV, color_yuv_spv, sizeof color_yuv_spv, 6, false);
+    addPipe(P_DWT2D, dwt_2d_spv, sizeof dwt_2d_spv, 2, false);
+    addPipe(P_ROWS, dwt_rows_spv, sizeof dwt_rows_spv, 2, false);
+    addPipe(P_COLS, dwt_cols_spv, sizeof dwt_cols_spv, 2, false);
+    addPipe(P_QUANT, quantize_spv, sizeof quantize_spv, 4, false);
+    addPipe(P_T1CM, t1_cm_spv, sizeof t1_cm_spv, 10, true);
+    addPipe(P_T1MQ, t1_mq_spv, sizeof t1_mq_spv, 8, false);
+    addPipe(P_SCAN, scan_spv, sizeof scan_spv, 2, false);
+    addPipe(P_COMPACT, compact_spv, sizeof compact_spv, 8, false);
+    addPipe(P_ORDER, order_spv, sizeof order_spv, 3, false);
     if (log_) {
         char buf[512];
         const char* tsNote = timestamps_
@@ -833,8 +957,12 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice phys, const Logger& log) : phys_(phy
                                  : (driverId_ == kDriverIdMesaKosmicKrisp
                                         ? ", GPU stage timestamps disabled on KosmicKrisp (wall-clock only)"
                                         : ", wall-clock timing only");
-        std::snprintf(buf, sizeof buf, "vulkan: %s (%u compute queues, %u transfer queues, subgroup %u%s%s)",
-                      name_.c_str(), numQueues_, numXfer_, sgp.subgroupSize, forceSubgroup32_ ? " -> 32" : "", tsNote);
+        std::snprintf(buf, sizeof buf, "vulkan: %s (%u compute queues%s, %u transfer queues%s, subgroup %u%s%s)",
+                      name_.c_str(), numQueues_,
+                      numComputeFamilies_ > 1 ? (" across " + std::to_string(numComputeFamilies_) + " families").c_str()
+                                              : "",
+                      numXfer_, umaInput_ ? ", zero-copy UMA" : "", sgp.subgroupSize,
+                      forceSubgroup32_ ? " -> 32" : "", tsNote);
         log_(LogLevel::Info, buf);
     }
 }
@@ -844,7 +972,7 @@ std::unique_ptr<EncoderSlot> VulkanDevice::createSlot(const FrameLayout& L, cons
 }
 
 uint64_t VulkanDevice::slotBytes(const FrameLayout& L, const EncodeSettings& s) const {
-    return slotSizes(L, s).deviceBytes(hostCoherentOnDeviceHeap_, hostCachedOnDeviceHeap_);
+    return slotSizes(L, s).deviceBytes(hostCoherentOnDeviceHeap_, hostCachedOnDeviceHeap_, umaInput_);
 }
 
 namespace {

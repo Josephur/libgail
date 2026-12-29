@@ -92,6 +92,8 @@ public:
     // Device memory one slot for this layout allocates (0 = none / unknown), and what is
     // left now; the pipeline sizes the number of frames in flight from these.
     virtual uint64_t slotBytes(const FrameLayout&, const EncodeSettings&) const { return 0; }
+    // Default number of frames in flight when the caller leaves it unspecified.
+    virtual int defaultSlots() const { return 3; }
     virtual DeviceMemory memory() const { return {}; }
 };
 

@@ -332,6 +332,26 @@ static void testDwtRoundTrip() {
     for (int i = 0; i < W * H; ++i) maxErr = std::max(maxErr, std::fabs(d[i] - img[i]));
     std::printf("dwt round trip max error %.3g\n", maxErr);
     CHECK(maxErr < 0.05, "round trip error too large");
+    if (dwtCpuArmSmeAvailable()) {
+        std::vector<float> a = img, b = img;
+        float* pa[1] = {a.data()};
+        float* pb[1] = {b.data()};
+        setDwtCpuArmSmeOverride(1);
+        fdwt97_2d(pa, 1, W, H, NL, nullptr);
+        setDwtCpuArmSmeOverride(0);
+        fdwt97_2d(pb, 1, W, H, NL, nullptr);
+        double maxFwd = 0;
+        for (int i = 0; i < W * H; ++i) maxFwd = std::max(maxFwd, (double)std::fabs(a[i] - b[i]));
+        setDwtCpuArmSmeOverride(1);
+        idwt97_2d(pa, 1, W, H, NL, 0, nullptr);
+        setDwtCpuArmSmeOverride(0);
+        idwt97_2d(pb, 1, W, H, NL, 0, nullptr);
+        setDwtCpuArmSmeOverride(-1);
+        double maxInv = 0;
+        for (int i = 0; i < W * H; ++i) maxInv = std::max(maxInv, (double)std::fabs(a[i] - b[i]));
+        std::printf("dwt ARM SME vs fallback: fwd max diff %.3g, inv max diff %.3g\n", maxFwd, maxInv);
+        CHECK(maxFwd < 1e-4 && maxInv < 1e-4, "ARM SME DWT differs from fallback");
+    }
 }
 
 static void testNorms() {

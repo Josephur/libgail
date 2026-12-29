@@ -8,9 +8,10 @@
 
 layout(local_size_x = 256) in;
 
+layout(set = 0, binding = 0, std430) readonly buffer PlanesBuf { float v[]; } P;
+layout(set = 0, binding = 1, std430) writeonly buffer DstBuf { uint16_t v[]; } O;
+
 layout(push_constant) uniform PC {
-    uint64_t planes;   // F32Buf: three reconstructed planes
-    uint64_t dst;      // U16Buf: w * h * 3 words
     uint stride;       // plane width
     uint planeSize;
     uint w, h;         // picture size
@@ -20,8 +21,6 @@ layout(push_constant) uniform PC {
 void main() {
     uint x = gl_GlobalInvocationID.x, y = gl_WorkGroupID.y;
     if (x >= w || y >= h) return;
-    F32Buf P = F32Buf(planes);
-    U16Buf O = U16Buf(dst);
     uint i = y * stride + x;
     float y0 = P.v[i], y1 = P.v[planeSize + i], y2 = P.v[2u * planeSize + i];
     vec3 v = vec3(y0 + float(ICT_R_Y2) * y2, y0 + float(ICT_G_Y1) * y1 + float(ICT_G_Y2) * y2, y0 + float(ICT_B_Y1) * y1);

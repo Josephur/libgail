@@ -1,7 +1,7 @@
 #version 460
 // SPDX-License-Identifier: MIT
-// Vertical 9/7 analysis on 32-column x 64-row tiles. Each tile is loaded with an
-// 8-row symmetric-extension halo into shared memory, the four lifting steps run
+// Vertical 9/7 analysis on 32-column x 64-row tiles. Each tile is loaded with a
+// 4-row symmetric-extension halo into shared memory, the four lifting steps run
 // there (the halo absorbs the +-4 sample dependency), and the interior rows are
 // written de-interleaved (low half / high half) to dst.
 #include "common.glsl"
@@ -9,31 +9,35 @@
 
 layout(local_size_x = 32, local_size_y = 8) in;
 
+layout(set = 0, binding = 0, std430) readonly buffer SrcBuf { float v[]; } S;
+layout(set = 0, binding = 1, std430) writeonly buffer DstBuf { float v[]; } D;
+
 layout(push_constant) uniform PC {
-    uint64_t src;
-    uint64_t dst;
     uint stride;
     uint planeSize;
     uint w, h;
 };
 
 #define TILE 64
-#define HALO 8
+#define HALO 4
 #define ROWS (TILE + 2 * HALO)
 
-shared float tile[ROWS][33];
+// Consecutive lx = 0..31 access consecutive floats in the same row: 32-wide is conflict-free.
+shared float tile[ROWS][32];
 
 const float ALPHA = float(DWT97_ALPHA);
 const float BETA = float(DWT97_BETA);
 const float GAMMA = float(DWT97_GAMMA);
 const float DELTA = float(DWT97_DELTA);
 const float K = float(DWT97_K);
+const float INV_K = 1.0 / K;
 
-int mirror(int i, int n) {
-    int period = 2 * (n - 1);
-    if (i < 0) i = -i;  // GLSL leaves % of negative operands undefined
-    i = i % period;
-    return i < n ? i : period - i;
+int mirrorIdx(int i, int n) {
+    while (i < 0 || i >= n) {
+        if (i < 0) i = -i;
+        if (i >= n) i = 2 * (n - 1) - i;
+    }
+    return i;
 }
 
 void main() {
@@ -42,36 +46,38 @@ void main() {
     int y0 = int(gl_WorkGroupID.y) * TILE;
     uint comp = gl_WorkGroupID.z;
     int n = int(h);
-    F32Buf S = F32Buf(src);
-    F32Buf D = F32Buf(dst);
     uint base = comp * planeSize + x;
     bool col = x < w;
     if (n == 1) {
         if (col && ly == 0u && y0 == 0) D.v[base] = S.v[base];
         return;
     }
+    bool interior = (y0 >= HALO) && (y0 + TILE + HALO <= n);
     for (int r = int(ly); r < ROWS; r += 8) {
-        int y = mirror(y0 - HALO + r, n);
+        int y = interior ? (y0 - HALO + r) : mirrorIdx(y0 - HALO + r, n);
         tile[r][lx] = col ? S.v[base + uint(y) * stride] : 0.0;
     }
     barrier();
     // tile row r holds sample y0 - HALO + r; y0 and HALO are even, so parity(r) = parity(sample)
-    for (int step = 0; step < 4; ++step) {
-        int parity = (step & 1) == 0 ? 1 : 0;
-        float c = step == 0 ? ALPHA : (step == 1 ? BETA : (step == 2 ? GAMMA : DELTA));
-        for (int r = parity + 2 * int(ly); r < ROWS - 1; r += 16) {
-            if (r == 0) continue;
-            tile[r][lx] += c * (tile[r - 1][lx] + tile[r + 1][lx]);
-        }
-        barrier();
-    }
+    for (int r = 1 + 2 * int(ly); r <= ROWS - 3; r += 16)
+        tile[r][lx] += ALPHA * (tile[r - 1][lx] + tile[r + 1][lx]);
+    barrier();
+    for (int r = 2 + 2 * int(ly); r <= ROWS - 4; r += 16)
+        tile[r][lx] += BETA * (tile[r - 1][lx] + tile[r + 1][lx]);
+    barrier();
+    for (int r = 3 + 2 * int(ly); r <= ROWS - 5; r += 16)
+        tile[r][lx] += GAMMA * (tile[r - 1][lx] + tile[r + 1][lx]);
+    barrier();
+    for (int r = 4 + 2 * int(ly); r <= ROWS - 6; r += 16)
+        tile[r][lx] += DELTA * (tile[r - 1][lx] + tile[r + 1][lx]);
+    barrier();
     if (!col) return;
-    uint sn = (h + 1u) / 2u;
+    uint sn = (h + 1u) >> 1;
     for (int r = HALO + int(ly); r < HALO + TILE; r += 8) {
         int y = y0 - HALO + r;
         if (y >= n) break;
         float v = tile[r][lx];
-        if ((y & 1) == 0) D.v[base + uint(y / 2) * stride] = v * (1.0 / K);
-        else D.v[base + (sn + uint(y / 2)) * stride] = v * K;
+        if ((y & 1) == 0) D.v[base + uint(y >> 1) * stride] = v * INV_K;
+        else D.v[base + (sn + uint(y >> 1)) * stride] = v * K;
     }
 }

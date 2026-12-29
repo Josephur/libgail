@@ -2,12 +2,60 @@
 #include "core/dwt_cpu.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
+#ifdef GAIL_HAVE_ARM_SME
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#elif defined(__linux__) && defined(__aarch64__)
+#include <sys/auxv.h>
+#endif
+#endif
 
 namespace gail {
 
+#ifdef GAIL_HAVE_ARM_SME
+namespace detail {
+bool armSmeHas16Floats();
+void fdwtColumnsSme(float* plane, int width, int h, int x0, int nx, float* strip);
+void idwtColumnsSme(float* plane, int width, int h, int x0, int nx, float* strip);
+}  // namespace detail
+#endif
+
 namespace {
+
+std::atomic<int> g_smeOverride{-1};  // -1 auto, 0 force fallback, 1 allow SME
+
+bool detectArmSmeHardware() {
+#ifdef GAIL_HAVE_ARM_SME
+    bool osHasSme = false;
+#ifdef __APPLE__
+    int v = 0;
+    size_t sz = sizeof(v);
+    osHasSme = sysctlbyname("hw.optional.arm.FEAT_SME", &v, &sz, nullptr, 0) == 0 && v == 1;
+#elif defined(__linux__) && defined(__aarch64__)
+    // HWCAP2_SME = 1 << 23 (Linux arm64 asm/hwcap.h)
+    osHasSme = (getauxval(AT_HWCAP2) & (1UL << 23)) != 0;
+#endif
+    return osHasSme && detail::armSmeHas16Floats();
+#else
+    return false;
+#endif
+}
+
+bool useArmSme() {
+    const int ov = g_smeOverride.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    static const bool envOff = [] {
+        const char* e = std::getenv("GAIL_CPU_NO_SME");
+        return e && *e == '1';
+    }();
+    if (ov < 0 && envOff) return false;
+    static const bool hw = detectArmSmeHardware();
+    return hw;
+}
 
 // Whole-sample symmetric extension index for a signal of length n (n >= 2).
 inline int mirror(int i, int n) {
@@ -70,6 +118,12 @@ constexpr int kStrip = 16;  // columns transformed together (one cache line per 
 // together and scattered back de-interleaved.
 void fdwtColumns(float* plane, int width, int h, int x0, int nx, float* strip) {
     if (h < 2) return;
+#ifdef GAIL_HAVE_ARM_SME
+    if (useArmSme()) {
+        detail::fdwtColumnsSme(plane, width, h, x0, nx, strip);
+        return;
+    }
+#endif
     for (int y = 0; y < h; ++y) {
         const float* src = plane + (size_t)y * width + x0;
         float* dst = strip + (size_t)y * kStrip;
@@ -109,6 +163,12 @@ void idwtRow(float* row, int w, float* tmp) {
 // backwards.
 void idwtColumns(float* plane, int width, int h, int x0, int nx, float* strip) {
     if (h < 2) return;
+#ifdef GAIL_HAVE_ARM_SME
+    if (useArmSme()) {
+        detail::idwtColumnsSme(plane, width, h, x0, nx, strip);
+        return;
+    }
+#endif
     const int sn = (h + 1) / 2;
     for (int i = 0; i < sn; ++i) {
         const float* src = plane + (size_t)i * width + x0;
@@ -262,5 +322,8 @@ void idwt97_2d(double* plane, int width, int height, int levels) {
         }
     }
 }
+
+bool dwtCpuArmSmeAvailable() { return detectArmSmeHardware(); }
+void setDwtCpuArmSmeOverride(int mode) { g_smeOverride.store(mode, std::memory_order_relaxed); }
 
 }  // namespace gail

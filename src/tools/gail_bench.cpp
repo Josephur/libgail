@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
         PipelineOptions po;
         po.fps = fps;
         po.limits = dciLimits(fps, mbps);
-        po.slotsPerDevice = slotsSet ? slots : backend == "cpu" ? kCpuSlots : slots;
+        po.slotsPerDevice = slotsSet ? slots : 0;
         po.lowPriority = lowPriority;
         po.deviceMemoryLimit = (uint64_t)(deviceMemoryMb * 1048576.0);
         po.onLog = [](const std::string& msg) { std::fprintf(stderr, "gail-bench: %s\n", msg.c_str()); };
@@ -131,10 +131,11 @@ int main(int argc, char** argv) {
             ++n;
         };
         PipelineSummary s = runPipeline(*src, devices, L, es, po);
+        const int activeSlots = s.slotsPerDevice.empty() ? po.slotsPerDevice : s.slotsPerDevice[0];
         std::printf("%s %s %dx%d: %lld frames in %.2f s = %.2f fps (%zu devices x %d slots), avg %.0f bytes, "
                     "non-compliant %lld\n",
                     backend.c_str(), profileName(prof), W, H, s.frames, s.seconds, s.frames / s.seconds, devices.size(),
-                    po.slotsPerDevice, (double)bytes / n, s.nonCompliant);
+                    activeSlots, (double)bytes / n, s.nonCompliant);
         const char* names[] = {"upload", "color", "dwt", "quant", "t1cm", "t1mq", "download", "gpu", "slot", "rc+t2"};
         std::printf("  avg ms:");
         const bool haveStages = sum[1] > 0 || sum[2] > 0 || sum[3] > 0 || sum[4] > 0 || sum[5] > 0 || sum[7] > 0;
