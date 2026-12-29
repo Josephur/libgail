@@ -54,12 +54,13 @@ public:
 std::unique_ptr<DecoderSlot> createCpuDecoderSlot(const FrameLayout& L, const DecodeSettings& s, std::shared_ptr<ThreadPool> pool);
 
 // Device memory a GPU decode slot takes: two sets of three float planes, the packed
-// picture, and room for a frame's codestream and block table.
+// picture, and room for a frame's codestream and block table (2 MiB allocation granularity).
 inline uint64_t gpuDecoderSlotBytes(const FrameLayout& L, const DecodeSettings& s) {
+    auto page = [](uint64_t b) { return (b + (2ull << 20) - 1) & ~((2ull << 20) - 1); };
     int w, h;
     decodedSize(L, s.reduce, w, h);
     const uint64_t npix = (uint64_t)L.width * L.height;
-    return 2 * npix * 12 + (uint64_t)w * h * 6 + (4u << 20);
+    return 2 * page(npix * 12) + page((uint64_t)w * h * 6 + 64) + (6ull << 20);
 }
 
 // Whether two layouts describe the same frame structure (size, levels, bands, blocks),

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <string>
@@ -36,6 +37,9 @@
 #include "core/thread_pool.h"
 #ifdef GAIL_HAVE_CUDA
 #include "cuda/cuda_host.h"
+#endif
+#ifdef GAIL_HAVE_VULKAN
+#include "vulkan/vk_device.h"
 #endif
 
 #define MQ_OUT_T uint8_t*
@@ -619,10 +623,26 @@ static void testGpu(Profile prof, bool cuda) {
             }
             std::printf("  %d of %d blocks stopped early\n", early, n);
         }
-        std::printf("  GPU time %.2f ms (upload %.2f color %.2f dwt %.2f quant %.2f t1cm %.2f t1mq %.2f download %.2f), "
-                    "wall %.2f ms, data %zu bytes\n",
-                    tm.gpu, tm.upload, tm.color, tm.dwt, tm.quant, tm.t1cm, tm.t1mq, tm.download, tm.total,
-                    tg.data.size());
+        const double maxPlausible = std::max(tm.total * 2.0, 10.0) + 50.0;
+        CHECK(std::isfinite(tm.total) && tm.total > 0.0 && tm.total < 60000.0, "%s: implausible wall time %.2f ms",
+              d->name().c_str(), tm.total);
+        for (double v : {tm.upload, tm.color, tm.dwt, tm.quant, tm.t1, tm.t1cm, tm.t1mq, tm.download, tm.gpu})
+            CHECK(std::isfinite(v) && v >= 0.0 && v <= maxPlausible, "%s: implausible stage timing %.2f ms (wall %.2f ms)",
+                  d->name().c_str(), v, tm.total);
+        if (tm.gpu > 0.0) {
+            std::printf("  GPU time %.2f ms (upload %.2f color %.2f dwt %.2f quant %.2f t1cm %.2f t1mq %.2f download %.2f), "
+                        "wall %.2f ms, data %zu bytes\n",
+                        tm.gpu, tm.upload, tm.color, tm.dwt, tm.quant, tm.t1cm, tm.t1mq, tm.download, tm.total,
+                        tg.data.size());
+            const double stageSum = tm.color + tm.dwt + tm.quant + tm.t1cm + tm.t1mq + tm.download;
+            CHECK(stageSum <= tm.gpu + 1.0, "%s: GPU stages %.2f ms exceed GPU total %.2f ms", d->name().c_str(), stageSum,
+                  tm.gpu);
+        } else {
+            std::printf("  wall %.2f ms (GPU stage timestamps unavailable), data %zu bytes\n", tm.total, tg.data.size());
+            CHECK(tm.color == 0.0 && tm.dwt == 0.0 && tm.quant == 0.0 && tm.t1 == 0.0 && tm.t1cm == 0.0 &&
+                      tm.t1mq == 0.0 && tm.download == 0.0,
+                  "%s: non-zero stage timing without GPU total", d->name().c_str());
+        }
         RateResult rr = allocateRate(L, tg, dciLimits(24));
         std::vector<uint8_t> cs;
         buildCodestream(L, tg, rr.passes.data(), &cs, nullptr, d->codestreamTag());
@@ -1115,7 +1135,10 @@ static void testFitSlots() {
             {
                 auto slot = d->createSlot(L, es);
                 const DeviceMemory m1 = d->memory();
-                used = m0.available > m1.available ? m0.available - m1.available : 0;
+                if (m0.usageKnown && m1.usageKnown)
+                    used = m1.used > m0.used ? m1.used - m0.used : 0;
+                else
+                    used = m0.available > m1.available ? m0.available - m1.available : 0;
             }
             std::printf("  %s %s: estimate %.0f MiB, driver %.0f MiB per frame, %.0f of %.0f MiB free\n", d->name().c_str(),
                         prof == Profile::Cinema2K ? "2K" : "4K", est / 1048576.0, used / 1048576.0,
@@ -1125,6 +1148,27 @@ static void testFitSlots() {
                   used / 1048576.0, est / 1048576.0);
             CHECK(used >= est / 2, "%s: estimate %.0f MiB far above the %.0f MiB used", d->name().c_str(),
                   est / 1048576.0, used / 1048576.0);
+            if (d->canDecode()) {
+                const DecodeSettings ds;
+                const uint64_t decEst = d->decoderSlotBytes(L, ds);
+                CHECK(decEst > 0, "%s: decoder slot size unknown", d->name().c_str());
+                const DeviceMemory dm0 = d->memory();
+                uint64_t decUsed;
+                {
+                    auto dslot = d->createDecoderSlot(L, ds);
+                    const DeviceMemory dm1 = d->memory();
+                    if (dm0.usageKnown && dm1.usageKnown)
+                        decUsed = dm1.used > dm0.used ? dm1.used - dm0.used : 0;
+                    else
+                        decUsed = dm0.available > dm1.available ? dm0.available - dm1.available : 0;
+                }
+                std::printf("  %s %s decode: estimate %.0f MiB, driver %.0f MiB per frame\n", d->name().c_str(),
+                            prof == Profile::Cinema2K ? "2K" : "4K", decEst / 1048576.0, decUsed / 1048576.0);
+                CHECK(decUsed <= decEst + decEst / 10, "%s: decode frame takes %.0f MiB, estimated %.0f",
+                      d->name().c_str(), decUsed / 1048576.0, decEst / 1048576.0);
+                CHECK(decUsed >= decEst / 2, "%s: decode estimate %.0f MiB far above the %.0f MiB used",
+                      d->name().c_str(), decEst / 1048576.0, decUsed / 1048576.0);
+            }
         }
         // a limit of 1.5 frames leaves one frame in flight; the run still completes
         auto src = openPatternSource(W, H, 4, 3);
@@ -2492,10 +2536,103 @@ static void testGpuDecode(Profile prof, bool cuda) {
             DecodeTimings t2;
             slot->decode(L, f.cs.data(), f.cs.size(), blk, got.data(), stride, &t2);
             slot->decode(L, f.cs.data(), f.cs.size(), blk, got.data(), stride, &t2);
-            std::printf("    steady state: Tier-1 %.2f ms, wavelet %.2f, color + download %.2f, total %.2f\n", t2.t1, t2.dwt, t2.color,
-                        t2.total);
+            const double maxPlausible = std::max(t2.total * 2.0, 10.0) + 50.0;
+            CHECK(std::isfinite(t2.total) && t2.total > 0.0 && t2.total < 60000.0, "%s: implausible decode wall time %.2f ms",
+                  d->name().c_str(), t2.total);
+            for (double v : {t2.t1, t2.dwt, t2.color})
+                CHECK(std::isfinite(v) && v >= 0.0 && v <= maxPlausible, "%s: implausible decode stage %.2f ms (wall %.2f ms)",
+                      d->name().c_str(), v, t2.total);
+            CHECK(t2.t1 + t2.dwt + t2.color <= maxPlausible, "%s: decode stages %.2f ms exceed wall %.2f ms",
+                  d->name().c_str(), t2.t1 + t2.dwt + t2.color, t2.total);
+            if (t2.t1 > 0.0 || t2.dwt > 0.0 || t2.color > 0.0)
+                std::printf("    steady state: Tier-1 %.2f ms, wavelet %.2f, color + download %.2f, total %.2f\n", t2.t1,
+                            t2.dwt, t2.color, t2.total);
+            else
+                std::printf("    steady state: total %.2f ms (GPU stage timestamps unavailable)\n", t2.total);
         }
     }
+    // Default 3-slot concurrency on the same GPU, including an oversized codestream that
+    // forces mid-flight input buffer growth on one slot while sibling slots are decoding.
+    // Regression check for MoltenVK BDA buffer destruction while compute work is in flight.
+    {
+        std::vector<CblkCode> blk;
+        CHECK(parsePackets(f.cs.data(), h, L, L.levels, blk, err), "concurrent packets: %s", err.c_str());
+        DecodeSettings ds;
+        int w, hh;
+        decodedSize(L, 0, w, hh);
+        std::vector<uint16_t> want((size_t)w * hh * 3);
+        createCpuDecoderSlot(L, ds, pool)->decode(L, f.cs.data(), f.cs.size(), blk, want.data(), (ptrdiff_t)w * 6, nullptr);
+        std::vector<uint8_t> grown = f.cs;
+        grown.resize(std::max<size_t>(grown.size(), 2400000u), 0);  // forces bytes_ reallocation past 1.5 MB * 1.5
+        for (auto& d : devs) {
+            constexpr int kSlots = 3;
+            std::vector<std::unique_ptr<DecoderSlot>> slots;
+            for (int i = 0; i < kSlots; ++i) slots.push_back(d->createDecoderSlot(L, ds));
+            std::atomic<int> failures{0};
+            std::string firstErr;
+            std::mutex errMu;
+            std::vector<std::thread> ths;
+            for (int s = 0; s < kSlots; ++s) {
+                ths.emplace_back([&, s] {
+                    std::vector<uint16_t> out((size_t)w * hh * 3);
+                    for (int iter = 0; iter < 4; ++iter) {
+                        const bool useGrown = (s == 1 && iter == 1) || (s == 2 && iter == 2);
+                        const auto& cs = useGrown ? grown : f.cs;
+                        try {
+                            slots[s]->decode(L, cs.data(), cs.size(), blk, out.data(), (ptrdiff_t)w * 6, nullptr);
+                        } catch (const std::exception& e) {
+                            std::lock_guard<std::mutex> l(errMu);
+                            if (firstErr.empty()) firstErr = e.what();
+                            ++failures;
+                            return;
+                        }
+                        int maxd = 0;
+                        for (size_t i = 0; i < out.size(); ++i)
+                            maxd = std::max(maxd, std::abs((int)out[i] - (int)want[i]) >> 4);
+                        if (maxd > 1) {
+                            std::lock_guard<std::mutex> l(errMu);
+                            if (firstErr.empty()) firstErr = "pixel diff " + std::to_string(maxd);
+                            ++failures;
+                            return;
+                        }
+                    }
+                });
+            }
+            for (auto& t : ths) t.join();
+            CHECK(failures.load() == 0, "%s %s concurrent 3-slot decode failed: %s", d->name().c_str(), profileName(prof),
+                  firstErr.c_str());
+        }
+    }
+}
+#endif
+
+#ifdef GAIL_HAVE_VULKAN
+// Timestamp query decoding: valid monotonic readings, 32-bit wrap-around, and rejection of
+// broken driver readings (zeroed tail queries causing 64-bit underflow, flat timestamps).
+static void testVulkanTimestampDecode() {
+    double d[7];
+    // Valid 64-bit monotonic timestamps at 1 ns/tick (10 ms total across 7 stages)
+    const uint64_t ok64[8] = {1000000000ull, 1000000000ull, 1001000000ull, 1003000000ull,
+                              1003000000ull, 1007000000ull, 1009500000ull, 1010000000ull};
+    CHECK(decodeVulkanTimestamps(ok64, 8, 64, 1.0f, 15.0, d), "valid 64-bit timestamps rejected");
+    CHECK(std::fabs(d[1] - 1.0) < 1e-6 && std::fabs(d[2] - 2.0) < 1e-6 && std::fabs(d[3]) < 1e-6 &&
+              std::fabs(d[4] - 4.0) < 1e-6 && std::fabs(d[5] - 2.5) < 1e-6 && std::fabs(d[6] - 0.5) < 1e-6,
+          "valid 64-bit stage deltas wrong");
+    // KosmicKrisp failure mode: queries 0..3 equal uptime, queries 4..7 zero (underflows 64-bit)
+    const uint64_t badUnderflow[8] = {16617632074285ull, 16617632074285ull, 16617632074285ull, 16617632074285ull,
+                                      0, 0, 0, 0};
+    CHECK(!decodeVulkanTimestamps(badUnderflow, 8, 64, 41.666668f, 30.0, d), "underflowing timestamps accepted");
+    for (double v : d) CHECK(v == 0.0, "rejected timestamps left non-zero delta");
+    // Flat equal timestamps when real work took >1 ms
+    const uint64_t flat[4] = {16617632074285ull, 16617632074285ull, 16617632074285ull, 16617632074285ull};
+    CHECK(!decodeVulkanTimestamps(flat, 4, 64, 41.666668f, 20.0, d), "flat timestamps accepted");
+    // Valid 32-bit counter wrap across the boundary (1000 ns/tick -> 1 ms + 2 ms)
+    const uint64_t wrap32[3] = {0xFFFFFC18ull, 0x00000000ull, 0x000007D0ull};
+    CHECK(decodeVulkanTimestamps(wrap32, 3, 32, 1000.0f, 10.0, d), "valid 32-bit wrap rejected");
+    CHECK(std::fabs(d[0] - 1.0) < 1e-6 && std::fabs(d[1] - 2.0) < 1e-6, "32-bit wrap deltas %.3f %.3f", d[0], d[1]);
+    // Implausibly large jump relative to wall-clock time
+    const uint64_t huge[2] = {1000ull, 1000ull + 500000000000ull};
+    CHECK(!decodeVulkanTimestamps(huge, 2, 64, 1.0f, 25.0, d), "implausibly huge timestamp jump accepted");
 }
 #endif
 
@@ -2587,6 +2724,7 @@ int main(int argc, char** argv) {
     run("matrix", testSourceMatrix);
     run("sources", testSourceErrors);
 #ifdef GAIL_HAVE_VULKAN
+    run("vkts", testVulkanTimestampDecode);
     run("gpudec2k", [] { testGpuDecode(Profile::Cinema2K, false); });
     run("gpudec4k", [] { testGpuDecode(Profile::Cinema4K, false); });
     run("gpumem", [] { testGpuMemory(false); });

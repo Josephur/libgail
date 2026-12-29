@@ -8,7 +8,8 @@ release is binary compatible with the ones before it (see
 
 ## Unreleased
 
-Fixes to the decoder. The header and the binary interface are unchanged.
+Fixes to the decoder and the Vulkan backend. The header, binary interface and encoded
+codestreams are unchanged.
 
 ### Library
 
@@ -29,6 +30,25 @@ Fixes to the decoder. The header and the binary interface are unchanged.
   `on_image`. A send from the callback now never waits, and a decode from it runs on the
   callback's own thread, on the device of the frame being delivered, which is idle
   meanwhile.
+
+### Vulkan backend
+
+* Concurrent multi-slot decoding on MoltenVK could lose the device with Metal error code 9
+  (`Invalid Resource`) when a slot resized or freed buffer-device-address (BDA) buffers
+  while another slot had compute work in flight. The decoder now packs block descriptors
+  before sizing its buffer and pre-sizes it for DCI frames, transfer-only staging buffers
+  no longer request BDA, and BDA buffer destruction synchronizes with active submissions
+  on MoltenVK while keeping full multi-slot concurrency.
+* Fixed concurrent submissions sharing the same `VkQueue` handle when a GPU has no
+  dedicated transfer queue family.
+* Unified-memory GPUs (such as Apple Silicon) allocate host-visible buffers from the same
+  device-local heap; `slotBytes()` and `decoderSlotBytes()` now include those buffers when
+  their memory types reside on the device-local heap, and `DeviceMemory` exposes driver
+  `heapUsage` alongside `available` for accurate per-process footprint measurement.
+* Disabled intra-command-buffer GPU timestamp queries on KosmicKrisp (whose query pools
+  yield flat/zeroed timestamps inside a single command buffer) and validated query deltas
+  across all Vulkan drivers, falling back explicitly to wall-clock timing when GPU stage
+  timestamps are unavailable.
 
 ## 1.1.0 — 2026-11-15
 

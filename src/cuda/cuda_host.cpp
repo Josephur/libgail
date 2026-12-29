@@ -240,10 +240,12 @@ public:
         DeviceMemory m;
         GailCudaMemory p{};
         if (api_->device_memory(d_, &p) == GAIL_CUDA_OK) {
-            auto& [total, available, budgeted] = m;
+            auto& [total, available, used, budgeted, usageKnown] = m;
             total = p.total;
             available = p.available;
+            used = 0;
             budgeted = p.budgeted != 0;
+            usageKnown = false;
         }
         return m;
     }

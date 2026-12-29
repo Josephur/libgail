@@ -304,15 +304,21 @@ int main(int argc, char** argv) {
         po.check = check;
         po.dumpReferenceEvery = dumpXyz;
         po.onFrame = [&](const FrameStats& st, const std::vector<uint8_t>&) {
-            if (verbose || !st.compliant)
-                std::fprintf(stderr,
-                             "frame %6lld dev %d %8zu bytes  est.PSNR %6.2f dB  T1 %.1f ms (color %.1f dwt %.1f q %.1f "
-                             "t1 %.1f) RC+T2 %.1f ms %s\n",
-                             st.index, st.device, st.bytes,
-                             st.mseEstimate > 0 ? 10 * std::log10(4095.0 * 4095.0 / st.mseEstimate) : 99.0,
-                             st.tier1.total, st.tier1.color, st.tier1.dwt, st.tier1.quant, st.tier1.t1, st.rateMs,
-                             st.compliant ? "" : st.checkSummary.c_str());
-            else if (st.index % 24 == 0)
+            if (verbose || !st.compliant) {
+                const bool haveStages = st.tier1.color > 0 || st.tier1.dwt > 0 || st.tier1.quant > 0 || st.tier1.t1 > 0;
+                const double psnr = st.mseEstimate > 0 ? 10 * std::log10(4095.0 * 4095.0 / st.mseEstimate) : 99.0;
+                if (haveStages)
+                    std::fprintf(stderr,
+                                 "frame %6lld dev %d %8zu bytes  est.PSNR %6.2f dB  T1 %.1f ms (color %.1f dwt %.1f q %.1f "
+                                 "t1 %.1f) RC+T2 %.1f ms %s\n",
+                                 st.index, st.device, st.bytes, psnr, st.tier1.total, st.tier1.color, st.tier1.dwt,
+                                 st.tier1.quant, st.tier1.t1, st.rateMs, st.compliant ? "" : st.checkSummary.c_str());
+                else
+                    std::fprintf(stderr,
+                                 "frame %6lld dev %d %8zu bytes  est.PSNR %6.2f dB  T1 %.1f ms (wall-clock) RC+T2 %.1f ms %s\n",
+                                 st.index, st.device, st.bytes, psnr, st.tier1.total, st.rateMs,
+                                 st.compliant ? "" : st.checkSummary.c_str());
+            } else if (st.index % 24 == 0)
                 std::fprintf(stderr, "frame %lld\r", st.index);
         };
         PipelineSummary sum = runPipeline(*src, devices, L, es, po);

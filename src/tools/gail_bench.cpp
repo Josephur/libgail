@@ -137,7 +137,13 @@ int main(int argc, char** argv) {
                     po.slotsPerDevice, (double)bytes / n, s.nonCompliant);
         const char* names[] = {"upload", "color", "dwt", "quant", "t1cm", "t1mq", "download", "gpu", "slot", "rc+t2"};
         std::printf("  avg ms:");
-        for (int i = 0; i < 10; ++i) std::printf(" %s %.2f", names[i], sum[i] / n);
+        const bool haveStages = sum[1] > 0 || sum[2] > 0 || sum[3] > 0 || sum[4] > 0 || sum[5] > 0 || sum[7] > 0;
+        if (haveStages) {
+            for (int i = 0; i < 10; ++i) std::printf(" %s %.2f", names[i], sum[i] / n);
+        } else {
+            std::printf(" slot %.2f rc+t2 %.2f (GPU stage timestamps unavailable; wall-clock only)", sum[8] / n,
+                        sum[9] / n);
+        }
         std::printf("\n  est. PSNR %.3f dB, Tier-1 symbols %.2fM/frame, coded %.2f MB/frame, %.3f bits/symbol\n",
                     psnr / n, sum[10] / n / 1e6, sum[11] / n / 1e6, sum[10] > 0 ? sum[11] * 8 / sum[10] : 0.0);
         for (size_t d = 0; d < devices.size(); ++d)

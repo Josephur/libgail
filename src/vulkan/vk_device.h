@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <deque>
+#include <initializer_list>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -16,6 +19,47 @@
 #include "core/backend.h"
 
 namespace gail {
+
+// VK_DRIVER_ID_MESA_KOSMICKRISP (added in Vulkan 1.4.326; numeric so Vulkan 1.3 headers
+// still compile).
+constexpr uint32_t kDriverIdMesaKosmicKrisp = 28;
+
+// Converts consecutive query timestamps (count >= 2) into stage durations in milliseconds.
+// Returns false and zeroes outMs if the readings are non-monotonic, flat when real work
+// ran, or exceed the host wall-clock duration by an implausible margin.
+inline bool decodeVulkanTimestamps(const uint64_t* ts, size_t count, uint32_t validBits, float timestampPeriod,
+                                   double wallMs, double* outMs) {
+    if (!outMs || count < 2) return false;
+    const size_t stages = count - 1;
+    for (size_t i = 0; i < stages; ++i) outMs[i] = 0.0;
+    if (validBits == 0 || !(timestampPeriod > 0.0f) || !std::isfinite(timestampPeriod)) return false;
+    const uint64_t mask = validBits >= 64 ? ~uint64_t(0) : ((uint64_t(1) << validBits) - 1);
+    const double k = (double)timestampPeriod * 1e-6;
+    // A synchronous submit-and-wait cannot have GPU stages longer than the host wall time
+    // (leave generous margin for clock-rate skew and timer granularity).
+    const double maxPlausible = std::max(wallMs * 2.0, 10.0) + 50.0;
+    double total = 0.0;
+    for (size_t i = 0; i < stages; ++i) {
+        const uint64_t a = ts[i] & mask, b = ts[i + 1] & mask;
+        if (validBits >= 64 && b < a) {
+            for (size_t j = 0; j < stages; ++j) outMs[j] = 0.0;
+            return false;
+        }
+        const uint64_t diff = (b - a) & mask;
+        const double ms = (double)diff * k;
+        if (!std::isfinite(ms) || ms < 0.0 || ms > maxPlausible) {
+            for (size_t j = 0; j < stages; ++j) outMs[j] = 0.0;
+            return false;
+        }
+        outMs[i] = ms;
+        total += ms;
+    }
+    if (total > maxPlausible || (wallMs >= 1.0 && total == 0.0)) {
+        for (size_t j = 0; j < stages; ++j) outMs[j] = 0.0;
+        return false;
+    }
+    return true;
+}
 
 #define VKCHECK(x)                                                                                   \
     do {                                                                                             \
@@ -59,12 +103,18 @@ public:
     bool canDecode() const override { return true; }
     std::unique_ptr<DecoderSlot> createDecoderSlot(const FrameLayout& L, const DecodeSettings& s) override;
     uint64_t decoderSlotBytes(const FrameLayout& L, const DecodeSettings& s) const override {
-        return gpuDecoderSlotBytes(L, s);
+        uint64_t total = gpuDecoderSlotBytes(L, s);
+        int w, h;
+        decodedSize(L, s.reduce, w, h);
+        // On unified-memory GPUs host-visible buffers come from the same device-local heap.
+        if (hostCachedOnDeviceHeap_) total += (uint64_t)w * h * 6 + 64;
+        if (hostCoherentOnDeviceHeap_) total += 4ull << 20;
+        return total;
     }
     // The decoder's pipelines, made when the first decode slot asks for them.
     VkPipeline decodePipe(int which);
     // The largest device-local heap: its size, and (with VK_EXT_memory_budget) how much of
-    // the driver's budget for this process is still unused.
+    // the driver's budget for this process is still unused plus this process's own usage.
     DeviceMemory memory() const override {
         VkPhysicalDeviceMemoryBudgetPropertiesEXT bud{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
         VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
@@ -81,6 +131,8 @@ public:
         }
         if (budgetExt_ && heap != UINT32_MAX) {
             m.budgeted = true;
+            m.usageKnown = true;
+            m.used = bud.heapUsage[heap];
             m.available = bud.heapBudget[heap] > bud.heapUsage[heap] ? bud.heapBudget[heap] - bud.heapUsage[heap] : 0;
         }
         return m;
@@ -101,13 +153,50 @@ public:
     VkPipeline pipes_[kMaxPipes] = {};  // the encoder's
     VkPipeline decodePipes_[kDecodePipes] = {};
     std::mutex decodeMutex_;
+    // MoltenVK attaches every live buffer-device-address buffer to every compute
+    // MTLCommandBuffer, so destroying a BDA buffer while another slot has work in flight
+    // triggers Metal Invalid Resource (code 9) and VK_ERROR_DEVICE_LOST. Submissions take
+    // a shared lock (no serialization between slots); BDA destruction takes a unique lock
+    // and drains the device first.
+    mutable std::shared_mutex bdaMutex_;
     float timestampPeriod_ = 1;
+    uint32_t timestampValidBits_ = 0;
+    uint32_t driverId_ = 0;
+    uint32_t deviceHeap_ = UINT32_MAX;
     bool timestamps_ = true;
     bool budgetExt_ = false;
+    bool hostCoherentOnDeviceHeap_ = false;
+    bool hostCachedOnDeviceHeap_ = false;
+    bool syncBdaDestroy_ = false;
+    bool flushFreeOnRelease_ = false;
+    mutable std::atomic<bool> timestampWarned_{false};
     VkPhysicalDeviceMemoryProperties memProps_;
 
+    std::shared_lock<std::shared_mutex> lockBdaUse() const {
+        return syncBdaDestroy_ ? std::shared_lock<std::shared_mutex>(bdaMutex_) : std::shared_lock<std::shared_mutex>();
+    }
+
+    // Drains all device queues while holding every queue mutex in fixed order (required
+    // because vkDeviceWaitIdle externally synchronizes every queue on the device).
+    // Caller must hold unique_lock on bdaMutex_ when syncBdaDestroy_ is enabled.
+    void waitAllQueuesLocked() {
+        std::vector<std::unique_lock<std::mutex>> locks;
+        locks.reserve(queues_.size() + xferQueues_.size());
+        for (auto& q : queues_) locks.emplace_back(q.m);
+        for (auto& q : xferQueues_) locks.emplace_back(q.m);
+        vkDeviceWaitIdle(dev_);
+    }
+
+    bool readTimestamps(const uint64_t* ts, size_t count, double wallMs, double* outMs) const {
+        if (decodeVulkanTimestamps(ts, count, timestampValidBits_, timestampPeriod_, wallMs, outMs)) return true;
+        if (timestamps_ && log_ && !timestampWarned_.exchange(true))
+            log_(LogLevel::Warning,
+                 "vulkan: GPU timestamps were non-monotonic or out of range; using wall-clock timing only");
+        return false;
+    }
+
     Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want,
-                        VkMemoryPropertyFlags fallback = 0) {
+                        VkMemoryPropertyFlags fallback = 0, bool deviceAddress = true) {
         Buffer b;
         b.size = size;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -118,8 +207,8 @@ public:
             bci.queueFamilyIndexCount = 2;
             bci.pQueueFamilyIndices = fams;
         }
-        bci.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bci.usage = usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                    (deviceAddress ? (VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) : 0);
         // Running out of memory is a soft failure: the pipeline runs with fewer frames in
         // flight. Nothing of this buffer is left behind.
         auto outOfMemory = [&](VkResult r, const char* kind) {
@@ -138,7 +227,7 @@ public:
         VkMemoryAllocateFlagsInfo fi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
         fi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        mai.pNext = &fi;
+        if (deviceAddress) mai.pNext = &fi;
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = type;
         r = vkAllocateMemory(dev_, &mai, nullptr, &b.mem);
@@ -147,9 +236,11 @@ public:
                            : "host-visible memory");
         VKCHECK(r);
         VKCHECK(vkBindBufferMemory(dev_, b.buf, b.mem, 0));
-        VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-        ai.buffer = b.buf;
-        b.addr = vkGetBufferDeviceAddress(dev_, &ai);
+        if (deviceAddress) {
+            VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            ai.buffer = b.buf;
+            b.addr = vkGetBufferDeviceAddress(dev_, &ai);
+        }
         if (memProps_.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
             VKCHECK(vkMapMemory(dev_, b.mem, 0, VK_WHOLE_SIZE, 0, &b.map));
         return b;
@@ -159,6 +250,21 @@ public:
         if (b.buf) vkDestroyBuffer(dev_, b.buf, nullptr);
         if (b.mem) vkFreeMemory(dev_, b.mem, nullptr);
         b = Buffer{};
+    }
+    void destroyBuffers(std::initializer_list<Buffer*> bufs) {
+        bool hasBda = false;
+        for (Buffer* b : bufs)
+            if (b->addr) {
+                hasBda = true;
+                break;
+            }
+        if (syncBdaDestroy_ && hasBda) {
+            std::unique_lock<std::shared_mutex> l(bdaMutex_);
+            waitAllQueuesLocked();
+            for (Buffer* b : bufs) destroy(*b);
+            return;
+        }
+        for (Buffer* b : bufs) destroy(*b);
     }
 
     uint32_t findType(uint32_t bits, VkMemoryPropertyFlags want) {
