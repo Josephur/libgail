@@ -171,17 +171,20 @@ struct SlotSizes {
     }
 };
 
-SlotSizes slotSizes(const FrameLayout& L, const EncodeSettings& s) {
+SlotSizes slotSizes(const FrameLayout& L, const EncodeSettings& s, uint32_t maxStorageRange) {
     SlotSizes z;
     z.npix = (size_t)L.width * L.height;
     z.n = (size_t)L.numCblks();
     z.bands = L.bands.size();
     z.inBytes = s.input.bytes();
-    // Generous capacities; overflow is detected and falls back to the CPU coder.
-    z.symCap = std::max<size_t>(64ull << 20, z.n * 6144);
-    z.outCap = z.symCap / 2 + z.n * 80;
+    // Generous capacities, bounded by the device's maxStorageBufferRange (minimum 128 MiB
+    // in Vulkan, which holds >134M symbols - >3x typical 4K frames); overflow is detected
+    // on the GPU and falls back to the CPU coder with exact output.
+    const size_t maxBuf = (size_t)maxStorageRange & ~(size_t)15;
+    z.symCap = std::min<size_t>(std::max<size_t>(64ull << 20, z.n * 6144), maxBuf);
+    z.outCap = std::min<size_t>((z.symCap / 2 + z.n * 80 + 15) & ~(size_t)15, maxBuf);
     z.passCap = z.n * kMaxPasses;
-    z.dataCap = std::max<size_t>(32ull << 20, z.n * 2048);
+    z.dataCap = std::min<size_t>(std::max<size_t>(32ull << 20, z.n * 2048), maxBuf);
     ColorConverter probe(s.color);  // sizes the optional 3D LUT buffer
     z.lut3d = std::max<size_t>(16, probe.lut3d().size() * 4);
     return z;
@@ -206,7 +209,7 @@ private:
         xferQueue_ = d.xferQueues_.empty() ? queue_ : &d.xferQueues_[qi % d.xferQueues_.size()];
         const uint32_t qFam = queue_->family;
         const uint32_t xFam = xferQueue_->family;
-        const SlotSizes z = slotSizes(L, s);
+        const SlotSizes z = slotSizes(L, s, d.maxStorageBufferRange_);
         const size_t npix = z.npix;
         n_ = (uint32_t)z.n;
         symCap_ = z.symCap;
@@ -754,6 +757,7 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice phys, const Logger& log) : phys_(phy
     vkGetPhysicalDeviceProperties(phys, &props);
     name_ = props.deviceName;
     timestampPeriod_ = props.limits.timestampPeriod;
+    maxStorageBufferRange_ = props.limits.maxStorageBufferRange;
     vkGetPhysicalDeviceMemoryProperties(phys, &memProps_);
 
     // Identify the largest device-local heap (same heap memory() inspects) and whether
@@ -972,7 +976,8 @@ std::unique_ptr<EncoderSlot> VulkanDevice::createSlot(const FrameLayout& L, cons
 }
 
 uint64_t VulkanDevice::slotBytes(const FrameLayout& L, const EncodeSettings& s) const {
-    return slotSizes(L, s).deviceBytes(hostCoherentOnDeviceHeap_, hostCachedOnDeviceHeap_, umaInput_);
+    return slotSizes(L, s, maxStorageBufferRange_)
+        .deviceBytes(hostCoherentOnDeviceHeap_, hostCachedOnDeviceHeap_, umaInput_);
 }
 
 namespace {

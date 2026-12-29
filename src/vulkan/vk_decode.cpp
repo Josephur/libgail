@@ -267,7 +267,9 @@ private:
             d_.destroy(hostBytes_);
             d_.destroy(bytes_);
             capBytes_ = 0;
-            const size_t cap = (bytes + bytes / 2 + 3) & ~(size_t)3;
+            size_t cap = (bytes + bytes / 2 + 3) & ~(size_t)3;
+            const size_t maxCap = (size_t)d_.maxStorageBufferRange_ & ~(size_t)3;
+            if (bytes <= maxCap && cap > maxCap) cap = maxCap;
             if (d_.umaInput_) {
                 hostBytes_ = d_.createBuffer(cap, 0, kDevLocal | kHostCached, kDevLocal | kHostCoherent, true, qFam);
             } else {
@@ -280,7 +282,9 @@ private:
             d_.destroy(hostDescs_);
             d_.destroy(descs_);
             capDescs_ = 0;
-            const size_t cap = ndesc + ndesc / 2;
+            size_t cap = ndesc + ndesc / 2;
+            const size_t maxDescs = (size_t)d_.maxStorageBufferRange_ / sizeof(BlockDesc);
+            if (ndesc <= maxDescs && cap > maxDescs) cap = maxDescs;
             if (d_.umaInput_) {
                 hostDescs_ = d_.createBuffer(cap * sizeof(BlockDesc), 0, kDevLocal | kHostCached, kDevLocal | kHostCoherent,
                                              true, qFam);

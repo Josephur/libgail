@@ -174,6 +174,7 @@ public:
     float timestampPeriod_ = 1;
     uint32_t timestampValidBits_ = 0;
     uint32_t driverId_ = 0;
+    uint32_t maxStorageBufferRange_ = 128u << 20;
     uint32_t deviceHeap_ = UINT32_MAX;
     bool timestamps_ = true;
     bool budgetExt_ = false;
@@ -240,7 +241,11 @@ public:
         VkWriteDescriptorSet writes[kMaxBindings];
         uint32_t i = 0;
         for (const Buffer* b : bufs) {
-            infos[i] = VkDescriptorBufferInfo{b->buf, 0, VK_WHOLE_SIZE};
+            if (b->size > maxStorageBufferRange_)
+                throw std::runtime_error(name_ + ": storage buffer (" + std::to_string(b->size) +
+                                         " bytes) exceeds maxStorageBufferRange (" +
+                                         std::to_string(maxStorageBufferRange_) + " bytes)");
+            infos[i] = VkDescriptorBufferInfo{b->buf, 0, b->size};
             writes[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             writes[i].dstSet = ds;
             writes[i].dstBinding = i;
