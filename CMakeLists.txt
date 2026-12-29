@@ -64,6 +64,28 @@ add_library(gail_core STATIC src/core/build_version.cpp ${GAIL_CORE_SOURCES})
 target_include_directories(gail_core PUBLIC src)
 target_link_libraries(gail_core PUBLIC Threads::Threads)
 
+# Optional runtime-dispatched ARM SME column DWT (compiled in its own translation unit
+# with -march=armv8-a+sme so the rest of libgail stays baseline ARMv8.0 for M1-M3 Macs).
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64|AARCH64)$")
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_REQUIRED_FLAGS "-march=armv8-a+sme")
+  check_cxx_source_compiles("
+    #include <arm_sme.h>
+    __arm_locally_streaming int f(float* p) {
+      svbool_t pg = svwhilelt_b32(0, 16);
+      svst1_f32(pg, p, svmla_n_f32_x(pg, svld1_f32(pg, p), svld1_f32(pg, p), 1.0f));
+      return (int)svcntw();
+    }
+    int main() { return 0; }
+  " GAIL_COMPILER_HAS_ARM_SME)
+  set(CMAKE_REQUIRED_FLAGS "")
+  if(GAIL_COMPILER_HAS_ARM_SME)
+    target_sources(gail_core PRIVATE src/core/dwt_cpu_sme.cpp)
+    set_source_files_properties(src/core/dwt_cpu_sme.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8-a+sme")
+    target_compile_definitions(gail_core PRIVATE GAIL_HAVE_ARM_SME=1)
+  endif()
+endif()
+
 # Refreshed on every build from git; the file only changes when the version does (cmake/BuildVersion.cmake)
 find_package(Git QUIET)
 set(GAIL_BUILD_VERSION_HEADER ${CMAKE_BINARY_DIR}/generated/gail_build_version.h)
@@ -88,7 +110,7 @@ if(GAIL_ENABLE_VULKAN)
   endif()
   find_program(GLSLC glslc REQUIRED)
   set(SHADER_DIR ${CMAKE_SOURCE_DIR}/src/vulkan/shaders)
-  set(SHADER_NAMES color color_yuv dwt_rows dwt_cols quantize t1_cm t1_mq compact scan order
+  set(SHADER_NAMES color color_yuv dwt_2d dwt_rows dwt_cols quantize t1_cm t1_mq compact scan order
                    dec_t1 dec_idwt_rows dec_idwt_cols dec_color)
   set(SPV_HEADERS)
   foreach(name ${SHADER_NAMES})

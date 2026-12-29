@@ -1,0 +1,170 @@
+#version 460
+// SPDX-License-Identifier: MIT
+// Fused 2D 9/7 analysis on 64x64 tiles with a 4-sample symmetric-extension halo on each
+// side. Runs horizontal lifting (with 1/K and K scaling) followed by vertical lifting
+// in shared memory and writes the four subbands (LL, HL, LH, HH) directly to dst,
+// eliminating the full-frame intermediate round-trip of separate row and column passes.
+#include "common.glsl"
+#include "kernels/dwt97.h"
+
+layout(local_size_x = 32, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer SrcBuf { float v[]; } S;
+layout(set = 0, binding = 1, std430) writeonly buffer DstBuf { float v[]; } D;
+
+layout(push_constant) uniform PC {
+    uint stride;
+    uint planeSize;
+    uint w, h;
+};
+
+#define TILE_X 64
+#define TILE_Y 64
+#define HALO 4
+#define COLS (TILE_X + 2 * HALO)
+#define ROWS (TILE_Y + 2 * HALO)
+
+// 73-wide stride avoids 2-way bank conflicts during horizontal even/odd lifting while
+// keeping vertical column accesses (consecutive lx = 0..31) conflict-free.
+shared float tile[ROWS][COLS + 1];
+
+const float ALPHA = float(DWT97_ALPHA);
+const float BETA = float(DWT97_BETA);
+const float GAMMA = float(DWT97_GAMMA);
+const float DELTA = float(DWT97_DELTA);
+const float K = float(DWT97_K);
+const float INV_K = 1.0 / K;
+
+int mirrorIdx(int i, int n) {
+    while (i < 0 || i >= n) {
+        if (i < 0) i = -i;
+        if (i >= n) i = 2 * (n - 1) - i;
+    }
+    return i;
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    int x0 = int(gl_WorkGroupID.x) * TILE_X;
+    int y0 = int(gl_WorkGroupID.y) * TILE_Y;
+    uint comp = gl_WorkGroupID.z;
+    int W = int(w), H = int(h);
+    uint pbase = comp * planeSize;
+
+    // Load tile + 4-sample symmetric halo. Interior tiles (the common case) skip mirroring.
+    bool interiorX = (x0 >= HALO) && (x0 + TILE_X + HALO <= W);
+    bool interiorY = (y0 >= HALO) && (y0 + TILE_Y + HALO <= H);
+    if (interiorX && interiorY) {
+        uint xStart = uint(x0 - HALO);
+        for (int ry = int(ly); ry < ROWS; ry += 8) {
+            uint rowOff = pbase + uint(y0 - HALO + ry) * stride + xStart;
+            tile[ry][lx] = S.v[rowOff + lx];
+            tile[ry][lx + 32u] = S.v[rowOff + lx + 32u];
+            if (lx < 8u) tile[ry][lx + 64u] = S.v[rowOff + lx + 64u];
+        }
+    } else {
+        int mx0 = mirrorIdx(x0 - HALO + int(lx), W);
+        int mx1 = mirrorIdx(x0 - HALO + int(lx) + 32, W);
+        int mx2 = lx < 8u ? mirrorIdx(x0 - HALO + int(lx) + 64, W) : 0;
+        for (int ry = int(ly); ry < ROWS; ry += 8) {
+            uint rowOff = pbase + uint(mirrorIdx(y0 - HALO + ry, H)) * stride;
+            tile[ry][lx] = S.v[rowOff + uint(mx0)];
+            tile[ry][lx + 32u] = S.v[rowOff + uint(mx1)];
+            if (lx < 8u) tile[ry][lx + 64u] = S.v[rowOff + uint(mx2)];
+        }
+    }
+    barrier();
+
+    // Horizontal 9/7 lifting across all ROWS (including vertical halo rows).
+    // x0 and HALO are even, so parity(rx) == parity(sample x).
+    for (int ry = int(ly); ry < ROWS; ry += 8) {
+        // Step 0: odd rx in [1..69] (35 samples -> lx in 0..31 covers 1..63, lx<3 covers 65..69)
+        uint o0 = 2u * lx + 1u;
+        tile[ry][o0] += ALPHA * (tile[ry][o0 - 1u] + tile[ry][o0 + 1u]);
+        if (lx < 3u) {
+            uint o1 = 65u + 2u * lx;
+            tile[ry][o1] += ALPHA * (tile[ry][o1 - 1u] + tile[ry][o1 + 1u]);
+        }
+    }
+    barrier();
+    for (int ry = int(ly); ry < ROWS; ry += 8) {
+        // Step 1: even rx in [2..68] (34 samples -> lx in 0..31 covers 2..64, lx<2 covers 66..68)
+        uint e0 = 2u * lx + 2u;
+        tile[ry][e0] += BETA * (tile[ry][e0 - 1u] + tile[ry][e0 + 1u]);
+        if (lx < 2u) {
+            uint e1 = 66u + 2u * lx;
+            tile[ry][e1] += BETA * (tile[ry][e1 - 1u] + tile[ry][e1 + 1u]);
+        }
+    }
+    barrier();
+    for (int ry = int(ly); ry < ROWS; ry += 8) {
+        // Step 2: odd rx in [3..67] (33 samples -> lx in 0..31 covers 3..65, lx==0 covers 67)
+        uint o0 = 2u * lx + 3u;
+        tile[ry][o0] += GAMMA * (tile[ry][o0 - 1u] + tile[ry][o0 + 1u]);
+        if (lx == 0u) tile[ry][67] += GAMMA * (tile[ry][66] + tile[ry][68]);
+    }
+    barrier();
+    for (int ry = int(ly); ry < ROWS; ry += 8) {
+        // Step 3: even rx in [4..66] (32 samples -> exact 1:1 with lx in 0..31).
+        // Reads only odd indices and writes only even indices, so horizontal 1/K scaling
+        // of even samples is race-free in place.
+        uint e0 = 2u * lx + 4u;
+        tile[ry][e0] = (tile[ry][e0] + DELTA * (tile[ry][e0 - 1u] + tile[ry][e0 + 1u])) * INV_K;
+    }
+    barrier();
+    for (int ry = int(ly); ry < ROWS; ry += 8) {
+        // Horizontal K scaling of odd interior samples [5..67].
+        tile[ry][2u * lx + 5u] *= K;
+    }
+    barrier();
+
+    // Vertical 9/7 lifting across the 64 interior columns (rx in [4..67], two columns per lane).
+    // y0 and HALO are even, so parity(ry) == parity(sample y).
+    uint c0 = HALO + lx;
+    uint c1 = HALO + 32u + lx;
+    // Step 0: odd ry in [1..37] (19 rows)
+    for (int ry = 1 + 2 * int(ly); ry <= ROWS - 3; ry += 16) {
+        tile[ry][c0] += ALPHA * (tile[ry - 1][c0] + tile[ry + 1][c0]);
+        tile[ry][c1] += ALPHA * (tile[ry - 1][c1] + tile[ry + 1][c1]);
+    }
+    barrier();
+    // Step 1: even ry in [2..36] (18 rows)
+    for (int ry = 2 + 2 * int(ly); ry <= ROWS - 4; ry += 16) {
+        tile[ry][c0] += BETA * (tile[ry - 1][c0] + tile[ry + 1][c0]);
+        tile[ry][c1] += BETA * (tile[ry - 1][c1] + tile[ry + 1][c1]);
+    }
+    barrier();
+    // Step 2: odd ry in [3..35] (17 rows)
+    for (int ry = 3 + 2 * int(ly); ry <= ROWS - 5; ry += 16) {
+        tile[ry][c0] += GAMMA * (tile[ry - 1][c0] + tile[ry + 1][c0]);
+        tile[ry][c1] += GAMMA * (tile[ry - 1][c1] + tile[ry + 1][c1]);
+    }
+    barrier();
+    // Step 3: even ry in [4..34] (16 rows)
+    for (int ry = 4 + 2 * int(ly); ry <= ROWS - 6; ry += 16) {
+        tile[ry][c0] += DELTA * (tile[ry - 1][c0] + tile[ry + 1][c0]);
+        tile[ry][c1] += DELTA * (tile[ry - 1][c1] + tile[ry + 1][c1]);
+    }
+    barrier();
+
+    // De-interleaved coalesced write-out to LL, HL, LH, HH.
+    uint snW = (w + 1u) >> 1;
+    uint snH = (h + 1u) >> 1;
+    uint xEven = uint(x0) + 2u * lx;
+    uint xOdd = xEven + 1u;
+    uint dstLowX = (uint(x0) >> 1) + lx;
+    uint dstHighX = snW + dstLowX;
+    bool okEven = xEven < w;
+    bool okOdd = xOdd < w;
+    for (int ry = HALO + int(ly); ry < HALO + TILE_Y; ry += 8) {
+        int y = y0 - HALO + ry;
+        if (y >= H) break;
+        bool oddY = (y & 1) != 0;
+        uint dstY = oddY ? (snH + uint(y >> 1)) : uint(y >> 1);
+        float vScale = oddY ? K : INV_K;
+        uint rowBase = pbase + dstY * stride;
+        if (okEven) D.v[rowBase + dstLowX] = tile[ry][HALO + 2u * lx] * vScale;
+        if (okOdd) D.v[rowBase + dstHighX] = tile[ry][HALO + 2u * lx + 1u] * vScale;
+    }
+}

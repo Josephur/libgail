@@ -23,26 +23,29 @@
 
 #include <mutex>
 
-#define GAIL_VK_GLOBAL_FUNCS(X) X(vkCreateInstance)
+#define GAIL_VK_GLOBAL_FUNCS(X) X(vkCreateInstance) X(vkEnumerateInstanceExtensionProperties)
 
 #define GAIL_VK_INSTANCE_FUNCS(X)                                                                      \
-    X(vkAllocateCommandBuffers) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindBufferMemory)      \
+    X(vkAllocateCommandBuffers) X(vkAllocateDescriptorSets) X(vkAllocateMemory)                        \
+    X(vkBeginCommandBuffer) X(vkBindBufferMemory) X(vkCmdBindDescriptorSets)                           \
     X(vkCmdBindPipeline) X(vkCmdCopyBuffer) X(vkCmdDispatch) X(vkCmdFillBuffer)                        \
     X(vkCmdPipelineBarrier) X(vkCmdPushConstants) X(vkCmdResetEvent2) X(vkCmdResetQueryPool)           \
     X(vkCmdSetEvent2) X(vkCmdWaitEvents2) X(vkCmdWriteTimestamp) X(vkCreateBuffer)                     \
-    X(vkCreateCommandPool) X(vkCreateComputePipelines) X(vkCreateDevice) X(vkCreateEvent)              \
+    X(vkCreateCommandPool) X(vkCreateComputePipelines) X(vkCreateDescriptorPool)                       \
+    X(vkCreateDescriptorSetLayout) X(vkCreateDevice) X(vkCreateEvent)                                  \
     X(vkCreateFence) X(vkCreatePipelineLayout) X(vkCreateQueryPool) X(vkCreateSemaphore)               \
-    X(vkCreateShaderModule) X(vkDestroyBuffer) X(vkDestroyCommandPool) X(vkDestroyDevice)              \
+    X(vkCreateShaderModule) X(vkDestroyBuffer) X(vkDestroyCommandPool) X(vkDestroyDescriptorPool)      \
+    X(vkDestroyDescriptorSetLayout) X(vkDestroyDevice)                                                 \
     X(vkDestroyEvent) X(vkDestroyFence) X(vkDestroyPipeline) X(vkDestroyPipelineLayout)                \
     X(vkDestroyQueryPool) X(vkDestroySemaphore) X(vkDestroyShaderModule) X(vkDeviceWaitIdle)           \
     X(vkEndCommandBuffer) X(vkEnumerateDeviceExtensionProperties) X(vkEnumeratePhysicalDevices)        \
     X(vkFreeCommandBuffers) X(vkFreeMemory)                                                            \
-    X(vkGetBufferDeviceAddress) X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue)                   \
+    X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue)                                               \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceMemoryProperties2)                     \
     X(vkGetPhysicalDeviceProperties)                                                                   \
     X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceQueueFamilyProperties)                      \
     X(vkGetQueryPoolResults) X(vkMapMemory) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkResetFences)       \
-    X(vkUnmapMemory) X(vkWaitForFences)
+    X(vkUnmapMemory) X(vkUpdateDescriptorSets) X(vkWaitForFences)
 
 namespace gail {
 

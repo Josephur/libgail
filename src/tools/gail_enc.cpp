@@ -295,7 +295,7 @@ int main(int argc, char** argv) {
         po.outDir = outDir;
         po.fps = fps;
         po.limits = dciLimits(fps, mbps);
-        po.slotsPerDevice = slotsSet ? slots : backend == "cpu" ? kCpuSlots : slots;
+        po.slotsPerDevice = slotsSet ? slots : 0;
         po.cpuThreads = threads;
         po.lowPriority = lowPriority;
         po.deviceMemoryLimit = (uint64_t)(deviceMemoryMb * 1048576.0);

@@ -7,22 +7,24 @@
 #extension GL_EXT_control_flow_attributes : require
 #define GAIL_GLSL 1
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0, std430) buffer InfoBuf { uint v[]; } INFO;
+layout(set = 0, binding = 1, std430) readonly buffer PassEndBuf { uint v[]; } PE;
+layout(set = 0, binding = 2, std430) writeonly buffer PassLenBuf { uint v[]; } PL;
+layout(set = 0, binding = 3, std430) readonly buffer ChunksBuf { uint v[]; } CH;
+layout(set = 0, binding = 4, std430) readonly buffer SymbolsBuf { uvec4 v[]; } SYV;
+layout(set = 0, binding = 5, std430) buffer OutBuf { uint8_t v[]; } g_out;
+layout(set = 0, binding = 6, std430) buffer CountersBuf { uint v[]; } CNT;
+layout(set = 0, binding = 7, std430) readonly buffer PermBuf { uint v[]; } PERM;
 
 layout(push_constant) uniform PC {
-    uint64_t info;      // U32Buf (nbps, passes, dataOffset, dataLen)
-    uint64_t passEnd;   // U32Buf
-    uint64_t passLen;   // U32Buf (output)
-    uint64_t chunks;    // U32Buf
-    uint64_t symbols;   // U8Buf
-    uint64_t outBuf;    // U8Buf
-    uint64_t counters;  // U32Buf: [1] output allocator, [2] error flags
-    uint64_t perm;      // U32Buf: processing order (largest blocks first)
     uint numCblks;
     uint outCapacity;
+    uint soloCount;     // longest code-blocks given 1-per-subgroup (avoids 32-way MQ tail divergence)
+    uint quadCount;     // next longest code-blocks packed 4-per-subgroup
 };
 
-U8Buf g_out;
 uint g_cap;
 bool g_overflow;
 
@@ -31,7 +33,7 @@ void mqPut(uint o, int i, uint v) {
     else g_overflow = true;
 }
 
-shared uint s_ctx[19][64];  // context states, [context][invocation]: conflict-free
+shared uint s_ctx[19][32];  // context states, [context][invocation]: conflict-free
 shared uint s_tab[47];
 
 #define MQ_OUT_T uint
@@ -40,6 +42,24 @@ shared uint s_tab[47];
 #define MQ_CTX(e, cx) s_ctx[cx][gl_LocalInvocationIndex]
 #define MQ_TAB(i) s_tab[i]
 #include "kernels/mq_encoder.h"
+
+void mqRenormFast(inout MqEnc e, uint o) {
+    int n = 15 - findMSB(e.A);
+    if (n < e.CT) {
+        e.A <<= uint(n);
+        e.C <<= uint(n);
+        e.CT -= n;
+        return;
+    }
+    do {
+        int s = min(n, e.CT);
+        e.A <<= uint(s);
+        e.C <<= uint(s);
+        e.CT -= s;
+        n -= s;
+        if (e.CT == 0) mq_byteout(e, o);
+    } while (n > 0);
+}
 
 // mq_encode (kernels/mq_encoder.h) with the context state t passed in and the new state
 // returned, so the caller can prefetch the next symbol's state and keep the shared-memory
@@ -57,21 +77,31 @@ uint mqEncodeT(inout MqEnc e, uint cx, uint t, uint d, uint o) {
         uint nmps = isMps ? mps : (mps ^ ((t >> 28) & 1u));
         t = s_tab[nidx] | (nmps << 31);
         s_ctx[cx][gl_LocalInvocationIndex] = t;
-        mq_renorm(e, o);
+        mqRenormFast(e, o);
     }
     return t;
 }
 
 void main() {
-    if (gl_LocalInvocationIndex < 47u) s_tab[gl_LocalInvocationIndex] = MQ_TABLE[gl_LocalInvocationIndex];
+    uint tid = gl_LocalInvocationIndex;
+    s_tab[tid] = MQ_TABLE[tid];
+    if (tid < 15u) s_tab[tid + 32u] = MQ_TABLE[tid + 32u];
     barrier();
-    if (gl_GlobalInvocationID.x >= numCblks) return;
-    uint cb = U32Buf(perm).v[gl_GlobalInvocationID.x];
-    U32Buf INFO = U32Buf(info);
-    U32Buf PE = U32Buf(passEnd);
-    U32Buf PL = U32Buf(passLen);
-    U32Buf CH = U32Buf(chunks);
-    U32Buf CNT = U32Buf(counters);
+    uint wg = gl_WorkGroupID.x;
+    uint quadWgs = (quadCount + 3u) >> 2;
+    uint rank;
+    if (wg < soloCount) {
+        if (tid != 0u) return;
+        rank = wg;
+    } else if (wg < soloCount + quadWgs) {
+        if (tid >= 4u) return;
+        rank = soloCount + (wg - soloCount) * 4u + tid;
+        if (rank >= soloCount + quadCount) return;
+    } else {
+        rank = soloCount + quadCount + (wg - soloCount - quadWgs) * 32u + tid;
+    }
+    if (rank >= numCblks) return;
+    uint cb = PERM.v[rank];
     // Symbols did not fit (pathological content): some chunks were never written, and the
     // host redoes this frame on the CPU
     if ((CNT.v[2] & 1u) != 0u) return;
@@ -91,11 +121,7 @@ void main() {
         INFO.v[4u * cb + 3u] = 0u;
         return;
     }
-    g_out = U8Buf(outBuf);
     g_overflow = false;
-
-    // Symbols are read 16 at a time (chunks are 16-byte aligned), one load ahead.
-    U32x4Buf SYV = U32x4Buf(symbols);
 
     MqEnc e;
     mq_init(e);

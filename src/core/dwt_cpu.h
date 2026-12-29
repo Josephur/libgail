@@ -35,4 +35,8 @@ void idwt97_2d(float* const* planes, int nplanes, int width, int height, int lev
 // Inverse of fdwt97_2d (double precision helper used for tests / norms).
 void idwt97_2d(double* plane, int width, int height, int levels);
 
+// Runtime ARM SME dispatch status and test override (-1 auto, 0 force fallback, 1 allow SME).
+bool dwtCpuArmSmeAvailable();
+void setDwtCpuArmSmeOverride(int mode);
+
 }  // namespace gail

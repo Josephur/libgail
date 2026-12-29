@@ -8,9 +8,10 @@
 
 layout(local_size_x = 256) in;
 
+layout(set = 0, binding = 0, std430) readonly buffer SrcBuf { float v[]; } S;
+layout(set = 0, binding = 1, std430) writeonly buffer DstBuf { float v[]; } D;
+
 layout(push_constant) uniform PC {
-    uint64_t src;
-    uint64_t dst;
     uint stride;       // plane width
     uint planeSize;    // width * height
     uint w, h;         // extent being reconstructed
@@ -19,33 +20,30 @@ layout(push_constant) uniform PC {
 shared float row[4096];
 
 const float K = float(DWT97_K);
-
-int mirror(int i, int n) {
-    if (i < 0) return -i;
-    if (i >= n) return 2 * (n - 1) - i;
-    return i;
-}
+const float INV_K = 1.0 / K;
 
 void lift(int parity, float c, int n) {
-    for (int i = int(gl_LocalInvocationID.x) * 2 + parity; i < n; i += 512)
-        row[i] += c * (row[mirror(i - 1, n)] + row[mirror(i + 1, n)]);
+    for (int i = int(gl_LocalInvocationID.x) * 2 + parity; i < n; i += 512) {
+        int im = i > 0 ? i - 1 : 1;
+        int ip = i + 1 < n ? i + 1 : n - 2;
+        row[i] += c * (row[im] + row[ip]);
+    }
     barrier();
 }
 
 void main() {
     uint y = gl_WorkGroupID.x;
     uint comp = gl_WorkGroupID.y;
-    F32Buf S = F32Buf(src);
-    F32Buf D = F32Buf(dst);
     uint base = comp * planeSize + y * stride;
     int n = int(w);
     if (n == 1) {
         if (gl_LocalInvocationID.x == 0u) D.v[base] = S.v[base];
         return;
     }
-    uint sn = (w + 1u) / 2u;
-    for (uint i = gl_LocalInvocationID.x; i < w; i += 256u)
-        row[i] = (i & 1u) == 0u ? S.v[base + i / 2u] * K : S.v[base + sn + i / 2u] * (1.0 / K);
+    uint sn = (w + 1u) >> 1;
+    uint hn = w - sn;
+    for (uint i = gl_LocalInvocationID.x; i < sn; i += 256u) row[2u * i] = S.v[base + i] * K;
+    for (uint i = gl_LocalInvocationID.x; i < hn; i += 256u) row[2u * i + 1u] = S.v[base + sn + i] * INV_K;
     barrier();
     lift(0, float(-(DWT97_DELTA)), n);
     lift(1, float(-(DWT97_GAMMA)), n);

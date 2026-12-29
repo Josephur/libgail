@@ -149,6 +149,7 @@ public:
     CpuDevice(int threads, bool lowPriority)
         : threads_(threads > 0 ? threads : usableCpuCount()), lowPriority_(lowPriority) {}
     std::string name() const override { return "CPU (" + std::to_string(threads_) + " threads)"; }
+    int defaultSlots() const override { return kCpuSlots; }
     std::unique_ptr<EncoderSlot> createSlot(const FrameLayout& L, const EncodeSettings& s) override {
         if (!pool_) pool_ = std::make_shared<ThreadPool>(threads_, lowPriority_);
         return std::make_unique<CpuSlot>(L, s, pool_);

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 // One Vulkan GPU as the encoder's and the decoder's slots see it: the logical device, its
-// queues, buffers with device addresses, and compute pipelines from embedded SPIR-V.
+// queues, buffers, per-binding-count descriptor/pipeline layouts, and compute pipelines
+// from embedded SPIR-V.
+//
+// Each slot binds only its own buffers via its own descriptor pool (no global buffer device
+// address tracking), so drivers such as MoltenVK keep slots resource-independent and can
+// overlap multiple frames in flight across hardware compute queues.
 #pragma once
 #include "vulkan/vk_loader.h"
 
@@ -11,7 +16,6 @@
 #include <deque>
 #include <initializer_list>
 #include <mutex>
-#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -73,7 +77,6 @@ struct Buffer {
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkDeviceSize size = 0;
-    VkDeviceAddress addr = 0;
     void* map = nullptr;
 };
 
@@ -81,6 +84,7 @@ class VulkanDevice : public Device {
 public:
     static constexpr int kMaxPipes = 16;
     static constexpr int kDecodePipes = 4;
+    static constexpr uint32_t kMaxBindings = 10;
     VulkanDevice(VkPhysicalDevice phys, const Logger& log);
 
     ~VulkanDevice() override {
@@ -90,7 +94,10 @@ public:
             if (p) vkDestroyPipeline(dev_, p, nullptr);
         for (auto p : decodePipes_)
             if (p) vkDestroyPipeline(dev_, p, nullptr);
-        vkDestroyPipelineLayout(dev_, layout_, nullptr);
+        for (auto pl : pipeLayouts_)
+            if (pl) vkDestroyPipelineLayout(dev_, pl, nullptr);
+        for (auto dsl : setLayouts_)
+            if (dsl) vkDestroyDescriptorSetLayout(dev_, dsl, nullptr);
         vkDestroyDevice(dev_, nullptr);
     }
 
@@ -99,6 +106,10 @@ public:
     const Logger& log() const { return log_; }
     std::unique_ptr<EncoderSlot> createSlot(const FrameLayout& L, const EncodeSettings& s) override;
     uint64_t slotBytes(const FrameLayout& L, const EncodeSettings& s) const override;
+    // Unified-memory single-queue GPUs (e.g. Apple Silicon / MoltenVK) have no separate
+    // PCIe transfer stage: 2 frames in flight saturate the GPU without adding a third
+    // frame's working set to the shared cache and unified memory bus.
+    int defaultSlots() const override { return (umaInput_ && numQueues_ == 1) ? 2 : 3; }
     // Decoding (vk_decode.cpp)
     bool canDecode() const override { return true; }
     std::unique_ptr<DecoderSlot> createDecoderSlot(const FrameLayout& L, const DecodeSettings& s) override;
@@ -106,13 +117,17 @@ public:
         uint64_t total = gpuDecoderSlotBytes(L, s);
         int w, h;
         decodedSize(L, s.reduce, w, h);
-        // On unified-memory GPUs host-visible buffers come from the same device-local heap.
-        if (hostCachedOnDeviceHeap_) total += (uint64_t)w * h * 6 + 64;
-        if (hostCoherentOnDeviceHeap_) total += 4ull << 20;
+        // On unified-memory GPUs host-visible buffers come from the same device-local heap;
+        // when umaInput_ is active, the decoder reads/writes those directly without device copies.
+        if (!umaInput_) {
+            if (hostCachedOnDeviceHeap_) total += (uint64_t)w * h * 6 + 64;
+            if (hostCoherentOnDeviceHeap_) total += 4ull << 20;
+        }
         return total;
     }
     // The decoder's pipelines, made when the first decode slot asks for them.
     VkPipeline decodePipe(int which);
+    uint32_t decodePipeBindings(int which) const { return which == 0 ? 4u : 2u; }
     // The largest device-local heap: its size, and (with VK_EXT_memory_budget) how much of
     // the driver's budget for this process is still unused plus this process's own usage.
     DeviceMemory memory() const override {
@@ -142,50 +157,33 @@ public:
     VkPhysicalDevice phys_;
     struct Queue {
         VkQueue q = VK_NULL_HANDLE;
+        uint32_t family = 0;
         std::mutex m;
         Queue() = default;
-        Queue(Queue&& o) noexcept : q(o.q) {}
+        Queue(Queue&& o) noexcept : q(o.q), family(o.family) {}
     };
     std::deque<Queue> queues_, xferQueues_;
-    uint32_t family_ = 0, xferFamily_ = 0, numQueues_ = 1, numXfer_ = 1;
+    uint32_t family_ = 0, xferFamily_ = 0, numQueues_ = 1, numXfer_ = 1, numComputeFamilies_ = 1;
     std::atomic<uint32_t> nextQueue_{0};
-    VkPipelineLayout layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout setLayouts_[kMaxBindings + 1] = {};
+    VkPipelineLayout pipeLayouts_[kMaxBindings + 1] = {};
     VkPipeline pipes_[kMaxPipes] = {};  // the encoder's
+    uint32_t pipeBindings_[kMaxPipes] = {};
     VkPipeline decodePipes_[kDecodePipes] = {};
     std::mutex decodeMutex_;
-    // MoltenVK attaches every live buffer-device-address buffer to every compute
-    // MTLCommandBuffer, so destroying a BDA buffer while another slot has work in flight
-    // triggers Metal Invalid Resource (code 9) and VK_ERROR_DEVICE_LOST. Submissions take
-    // a shared lock (no serialization between slots); BDA destruction takes a unique lock
-    // and drains the device first.
-    mutable std::shared_mutex bdaMutex_;
     float timestampPeriod_ = 1;
     uint32_t timestampValidBits_ = 0;
     uint32_t driverId_ = 0;
+    uint32_t maxStorageBufferRange_ = 128u << 20;
     uint32_t deviceHeap_ = UINT32_MAX;
     bool timestamps_ = true;
     bool budgetExt_ = false;
     bool hostCoherentOnDeviceHeap_ = false;
     bool hostCachedOnDeviceHeap_ = false;
-    bool syncBdaDestroy_ = false;
+    bool umaInput_ = false;
     bool flushFreeOnRelease_ = false;
     mutable std::atomic<bool> timestampWarned_{false};
     VkPhysicalDeviceMemoryProperties memProps_;
-
-    std::shared_lock<std::shared_mutex> lockBdaUse() const {
-        return syncBdaDestroy_ ? std::shared_lock<std::shared_mutex>(bdaMutex_) : std::shared_lock<std::shared_mutex>();
-    }
-
-    // Drains all device queues while holding every queue mutex in fixed order (required
-    // because vkDeviceWaitIdle externally synchronizes every queue on the device).
-    // Caller must hold unique_lock on bdaMutex_ when syncBdaDestroy_ is enabled.
-    void waitAllQueuesLocked() {
-        std::vector<std::unique_lock<std::mutex>> locks;
-        locks.reserve(queues_.size() + xferQueues_.size());
-        for (auto& q : queues_) locks.emplace_back(q.m);
-        for (auto& q : xferQueues_) locks.emplace_back(q.m);
-        vkDeviceWaitIdle(dev_);
-    }
 
     bool readTimestamps(const uint64_t* ts, size_t count, double wallMs, double* outMs) const {
         if (decodeVulkanTimestamps(ts, count, timestampValidBits_, timestampPeriod_, wallMs, outMs)) return true;
@@ -195,20 +193,93 @@ public:
         return false;
     }
 
+    void ensureLayout(uint32_t count) {
+        if (setLayouts_[count]) return;
+        std::vector<VkDescriptorSetLayoutBinding> binds(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            binds[i].binding = i;
+            binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            binds[i].descriptorCount = 1;
+            binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dslci.bindingCount = count;
+        dslci.pBindings = binds.data();
+        VKCHECK(vkCreateDescriptorSetLayout(dev_, &dslci, nullptr, &setLayouts_[count]));
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushSize};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &setLayouts_[count];
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+        VKCHECK(vkCreatePipelineLayout(dev_, &plci, nullptr, &pipeLayouts_[count]));
+    }
+
+    VkDescriptorPool createDescriptorPool(uint32_t maxSets, uint32_t maxStorageBuffers) const {
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, maxStorageBuffers};
+        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpci.maxSets = maxSets;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &dps;
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        VKCHECK(vkCreateDescriptorPool(dev_, &dpci, nullptr, &pool));
+        return pool;
+    }
+
+    VkDescriptorSet allocSet(VkDescriptorPool pool, uint32_t count) const {
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dsai.descriptorPool = pool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &setLayouts_[count];
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        VKCHECK(vkAllocateDescriptorSets(dev_, &dsai, &ds));
+        return ds;
+    }
+
+    void writeSet(VkDescriptorSet ds, std::initializer_list<const Buffer*> bufs) const {
+        VkDescriptorBufferInfo infos[kMaxBindings];
+        VkWriteDescriptorSet writes[kMaxBindings];
+        uint32_t i = 0;
+        for (const Buffer* b : bufs) {
+            if (b->size > maxStorageBufferRange_)
+                throw std::runtime_error(name_ + ": storage buffer (" + std::to_string(b->size) +
+                                         " bytes) exceeds maxStorageBufferRange (" +
+                                         std::to_string(maxStorageBufferRange_) + " bytes)");
+            infos[i] = VkDescriptorBufferInfo{b->buf, 0, b->size};
+            writes[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            writes[i].dstSet = ds;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &infos[i];
+            ++i;
+        }
+        vkUpdateDescriptorSets(dev_, i, writes, 0, nullptr);
+    }
+
+    VkDescriptorSet makeSet(VkDescriptorPool pool, std::initializer_list<const Buffer*> bufs) const {
+        VkDescriptorSet ds = allocSet(pool, (uint32_t)bufs.size());
+        writeSet(ds, bufs);
+        return ds;
+    }
+
     Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want,
-                        VkMemoryPropertyFlags fallback = 0, bool deviceAddress = true) {
+                        VkMemoryPropertyFlags fallback = 0, bool storage = true,
+                        uint32_t ownerFamily = UINT32_MAX, uint32_t secondFamily = UINT32_MAX) {
         Buffer b;
         b.size = size;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bci.size = size;
-        const uint32_t fams[2] = {family_, xferFamily_};
-        if (xferFamily_ != family_) {
+        const uint32_t f0 = ownerFamily == UINT32_MAX ? family_ : ownerFamily;
+        const uint32_t f1 = secondFamily == UINT32_MAX ? (ownerFamily == UINT32_MAX ? xferFamily_ : f0) : secondFamily;
+        const uint32_t fams[2] = {f0, f1};
+        if (f1 != f0) {
             bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
             bci.queueFamilyIndexCount = 2;
             bci.pQueueFamilyIndices = fams;
         }
         bci.usage = usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                    (deviceAddress ? (VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) : 0);
+                    (storage ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0);
         // Running out of memory is a soft failure: the pipeline runs with fewer frames in
         // flight. Nothing of this buffer is left behind.
         auto outOfMemory = [&](VkResult r, const char* kind) {
@@ -224,10 +295,7 @@ public:
         uint32_t type = findType(req.memoryTypeBits, want);
         if (type == UINT32_MAX && fallback) type = findType(req.memoryTypeBits, fallback);
         if (type == UINT32_MAX) throw std::runtime_error("no suitable memory type");
-        VkMemoryAllocateFlagsInfo fi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
-        fi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        if (deviceAddress) mai.pNext = &fi;
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = type;
         r = vkAllocateMemory(dev_, &mai, nullptr, &b.mem);
@@ -236,11 +304,6 @@ public:
                            : "host-visible memory");
         VKCHECK(r);
         VKCHECK(vkBindBufferMemory(dev_, b.buf, b.mem, 0));
-        if (deviceAddress) {
-            VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-            ai.buffer = b.buf;
-            b.addr = vkGetBufferDeviceAddress(dev_, &ai);
-        }
         if (memProps_.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
             VKCHECK(vkMapMemory(dev_, b.mem, 0, VK_WHOLE_SIZE, 0, &b.map));
         return b;
@@ -252,18 +315,6 @@ public:
         b = Buffer{};
     }
     void destroyBuffers(std::initializer_list<Buffer*> bufs) {
-        bool hasBda = false;
-        for (Buffer* b : bufs)
-            if (b->addr) {
-                hasBda = true;
-                break;
-            }
-        if (syncBdaDestroy_ && hasBda) {
-            std::unique_lock<std::shared_mutex> l(bdaMutex_);
-            waitAllQueuesLocked();
-            for (Buffer* b : bufs) destroy(*b);
-            return;
-        }
         for (Buffer* b : bufs) destroy(*b);
     }
 
@@ -272,7 +323,8 @@ public:
             if ((bits & (1u << i)) && (memProps_.memoryTypes[i].propertyFlags & want) == want) return i;
         return UINT32_MAX;
     }
-    VkPipeline makePipe(const uint32_t* code, size_t size, bool needSubgroup32) {
+    VkPipeline makePipe(const uint32_t* code, size_t size, uint32_t numBindings, bool needSubgroup32) {
+        ensureLayout(numBindings);
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = size;
         smci.pCode = code;
@@ -290,7 +342,7 @@ public:
             cpci.stage.pNext = &rss;
             cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
         }
-        cpci.layout = layout_;
+        cpci.layout = pipeLayouts_[numBindings];
         VkPipeline p;
         VKCHECK(vkCreateComputePipelines(dev_, VK_NULL_HANDLE, 1, &cpci, nullptr, &p));
         vkDestroyShaderModule(dev_, mod, nullptr);

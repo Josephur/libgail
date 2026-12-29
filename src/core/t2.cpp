@@ -19,8 +19,8 @@ namespace {
 
 int floorLog2(uint32_t v) { return FIND_MSB(v); }
 
-void putNumPasses(BitWriter& bw, int n) {
-    if (n == 1) bw.putBits(0, 1);
+template <typename BW> inline void putNumPasses(BW& bw, int n) {
+    if (n == 1) bw.putBit(0);
     else if (n == 2) bw.putBits(2, 2);
     else if (n <= 5) bw.putBits(0xC | (n - 3), 4);
     else if (n <= 36) bw.putBits(0x1E0 | (n - 6), 9);
@@ -35,82 +35,103 @@ struct PacketWriter {
     TagTree incl, imsb;
 
     // Appends the packet to dst (if non-null); returns its size in bytes.
-    size_t write(int comp, int res, int prec, std::vector<uint8_t>* dst) {
+    template <typename BW> size_t writeImpl(int comp, int res, int prec, BW& bw, std::vector<uint8_t>* dst) {
         const Resolution& R = L.resolution(comp, res);
         const Precinct& P = R.precincts[prec];
+        const Subband* bands = L.bands.data();
+        const CblkInfo* info = t1.info.data();
+        const uint32_t* passLen = t1.passLen.data();
         bool any = false;
         for (int k = 0; k < P.nb && !any; ++k) {
             const PrecinctBand& pb = P.bands[k];
-            const Subband& b = L.bands[pb.band];
-            for (int j = 0; j < pb.ncby && !any; ++j)
+            const Subband& b = bands[pb.band];
+            for (int j = 0; j < pb.ncby && !any; ++j) {
+                const uint8_t* prow = passes + b.cblkBase + (pb.cby0 + j) * b.ncbx + pb.cbx0;
                 for (int i = 0; i < pb.ncbx; ++i)
-                    if (passes[b.cblkBase + (pb.cby0 + j) * b.ncbx + pb.cbx0 + i]) {
+                    if (prow[i]) {
                         any = true;
                         break;
                     }
+            }
         }
-        BitWriter bw(dst);
         if (!any) {
-            bw.putBit(0);
-            return bw.flush();
+            if (dst) dst->push_back(0);
+            return 1;
         }
         bw.putBit(1);
         size_t body = 0;
         for (int k = 0; k < P.nb; ++k) {
             const PrecinctBand& pb = P.bands[k];
             if (!pb.ncbx) continue;
-            const Subband& b = L.bands[pb.band];
-            incl.init(pb.ncbx, pb.ncby);
-            imsb.init(pb.ncbx, pb.ncby);
-            for (int j = 0; j < pb.ncby; ++j)
-                for (int i = 0; i < pb.ncbx; ++i) {
-                    const int ci = b.cblkBase + (pb.cby0 + j) * b.ncbx + pb.cbx0 + i;
-                    incl.setLeaf(j * pb.ncbx + i, passes[ci] ? 0 : 1);
-                    imsb.setLeaf(j * pb.ncbx + i, b.Mb - (int)t1.info[ci].nbps);
+            const Subband& b = bands[pb.band];
+            const int ncbx = pb.ncbx, ncby = pb.ncby;
+            const int rowBase0 = b.cblkBase + pb.cby0 * b.ncbx + pb.cbx0;
+            incl.init(ncbx, ncby);
+            imsb.init(ncbx, ncby);
+            for (int j = 0; j < ncby; ++j) {
+                const int rowBase = rowBase0 + j * b.ncbx;
+                const int leafBase = j * ncbx;
+                for (int i = 0; i < ncbx; ++i) {
+                    const int ci = rowBase + i;
+                    incl.setLeaf(leafBase + i, passes[ci] ? 0 : 1);
+                    imsb.setLeaf(leafBase + i, b.Mb - (int)info[ci].nbps);
                 }
+            }
             incl.finalize();
             imsb.finalize();
-            for (int j = 0; j < pb.ncby; ++j)
-                for (int i = 0; i < pb.ncbx; ++i) {
-                    const int leaf = j * pb.ncbx + i;
-                    const int ci = b.cblkBase + (pb.cby0 + j) * b.ncbx + pb.cbx0 + i;
+            for (int j = 0; j < ncby; ++j) {
+                const int rowBase = rowBase0 + j * b.ncbx;
+                const int leafBase = j * ncbx;
+                for (int i = 0; i < ncbx; ++i) {
+                    const int leaf = leafBase + i;
+                    const int ci = rowBase + i;
                     incl.encode(bw, leaf, 1);
                     const int np = passes[ci];
                     if (!np) continue;
                     imsb.encode(bw, leaf, 999);
                     putNumPasses(bw, np);
-                    const uint32_t len = t1.len(ci, np - 1);
-                    int lblock = 3;
+                    const uint32_t len = passLen[info[ci].passBase + np - 1];
                     const int extra = floorLog2((uint32_t)np);
                     const int need = len ? floorLog2(len) + 1 : 1;
-                    const int incr = std::max(0, need - (lblock + extra));
-                    bw.putBits(((1u << incr) - 1u) << 1, incr + 1);  // incr ones, then 0
-                    lblock += incr;
-                    bw.putBits(len, lblock + extra);
+                    const int incr = std::max(0, need - (3 + extra));
+                    if (incr > 0) bw.putBits(((1u << incr) - 1u) << 1, incr + 1);  // incr ones, then 0
+                    else bw.putBit(0);
+                    bw.putBits(len, 3 + incr + extra);
                     body += len;
                 }
+            }
         }
         const size_t hdr = bw.flush();
-        if (dst) {
-            size_t pos = dst->size();
-            dst->resize(pos + body);
-            uint8_t* out = dst->data();
+        if (dst && body > 0) {
+            const uint8_t* srcData = t1.data.data();
             for (int k = 0; k < P.nb; ++k) {
                 const PrecinctBand& pb = P.bands[k];
                 if (!pb.ncbx) continue;
-                const Subband& b = L.bands[pb.band];
-                for (int j = 0; j < pb.ncby; ++j)
+                const Subband& b = bands[pb.band];
+                const int rowBase0 = b.cblkBase + pb.cby0 * b.ncbx + pb.cbx0;
+                for (int j = 0; j < pb.ncby; ++j) {
+                    const int rowBase = rowBase0 + j * b.ncbx;
                     for (int i = 0; i < pb.ncbx; ++i) {
-                        const int ci = b.cblkBase + (pb.cby0 + j) * b.ncbx + pb.cbx0 + i;
+                        const int ci = rowBase + i;
                         const int np = passes[ci];
                         if (!np) continue;
-                        const uint32_t len = t1.len(ci, np - 1);
-                        std::memcpy(out + pos, t1.data.data() + t1.info[ci].dataOffset, len);
-                        pos += len;
+                        const uint32_t len = passLen[info[ci].passBase + np - 1];
+                        const uint8_t* s = srcData + info[ci].dataOffset;
+                        dst->insert(dst->end(), s, s + len);
                     }
+                }
             }
         }
         return hdr + body;
+    }
+
+    size_t write(int comp, int res, int prec, std::vector<uint8_t>* dst) {
+        if (dst) {
+            BitWriter bw(dst);
+            return writeImpl(comp, res, prec, bw, dst);
+        }
+        BitCounter bc;
+        return writeImpl(comp, res, prec, bc, nullptr);
     }
 };
 
@@ -205,20 +226,26 @@ void buildCodestream(const FrameLayout& L, const Tier1Frame& t1, const uint8_t* 
     const std::string comment = codestreamComment(tag);
     const size_t longest = std::strlen(codestreamLabel()) + 1 + kMaxDeviceTagBytes;
     const size_t slack = longest - comment.size();
-    std::vector<uint8_t> hdr;
-    writeMainHeader(L, hdr, ntp, comment);
-    const size_t tlmPos = hdr.size() - 5 * ntp;
+    size_t hdrSize = 0;
+    size_t tlmPos = 0;
     if (out) {
         out->clear();
-        out->reserve(1400000);
-        *out = hdr;
+        if (out->capacity() < 1400000) out->reserve(1400000);
+        writeMainHeader(L, *out, ntp, comment);
+        hdrSize = out->size();
+        tlmPos = hdrSize - 5 * ntp;
+    } else {
+        // SOC(2) + SIZ(2+38+3*3) + COD(2+12+nres) + QCD(2+3+2*nb) + [POC(2+2+14)] + COM(2+4+len) + TLM(2+4+5*ntp)
+        hdrSize = 2 + (2 + 38 + 3 * kNumComps) + (2 + 12 + (size_t)L.numRes()) +
+                  (2 + 3 + 2 * (size_t)L.bandsPerComp()) + (fourk ? 18 : 0) + (2 + 4 + comment.size()) +
+                  (2 + 4 + 5 * (size_t)ntp);
     }
 
     ProgressionVolume vols[2];
     const int npoc = progressionVolumes(L, vols);
     CodestreamSizes sz;
     sz.numTileParts = ntp;
-    size_t total = hdr.size() + slack;
+    size_t total = hdrSize + slack;
     for (int pi = 0; pi < npoc; ++pi) {
         for (int c = 0; c < kNumComps; ++c) {
             const int tp = pi * 3 + c;

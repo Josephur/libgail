@@ -7,11 +7,12 @@
 
 layout(local_size_x = 64) in;
 
+layout(set = 0, binding = 0, std430) readonly buffer BytesBuf { uint8_t v[]; } BYTES;
+layout(set = 0, binding = 1, std430) readonly buffer DescsBuf { uint v[]; } D;
+layout(set = 0, binding = 2, std430) buffer PlanesBuf { uint v[]; } P;
+layout(set = 0, binding = 3, std430) readonly buffer TablesBuf { uint8_t v[]; } TAB;
+
 layout(push_constant) uniform PC {
-    uint64_t bytes;     // U8Buf: the frame's codestream
-    uint64_t descs;     // U32Buf: 6 words per block (see below)
-    uint64_t planes;    // U32Buf / F32Buf: the three wavelet planes, zero on entry
-    uint64_t tables;    // U8Buf: zero-coding contexts (2048), then sign contexts (256)
     uint nbytes;
     uint ndesc;
     uint planeWords;
@@ -21,13 +22,13 @@ layout(push_constant) uniform PC {
 #define GAIL_GLSL 1
 uint g_ctx[19];
 #define MQD_IN_T uint
-#define MQD_BYTE(cs, i) uint(U8Buf(bytes).v[(cs) + (i)])
+#define MQD_BYTE(cs, i) uint(BYTES.v[(cs) + (i)])
 #define MQD_CTX(d, cx) g_ctx[cx]
 #define T1D_OUT_T uint
-#define T1D_WR(dst, i, word) U32Buf(planes).v[(dst) + ((i) >> 5) * stride + ((i) & 31u)] = (word)
-#define T1D_RD(dst, i) U32Buf(planes).v[(dst) + ((i) >> 5) * stride + ((i) & 31u)]
-#define T1D_ZC(i) uint(U8Buf(tables).v[(i)])
-#define T1D_SC(i) uint(U8Buf(tables).v[2048u + (i)])
+#define T1D_WR(dst, i, word) P.v[(dst) + ((i) >> 5) * stride + ((i) & 31u)] = (word)
+#define T1D_RD(dst, i) P.v[(dst) + ((i) >> 5) * stride + ((i) & 31u)]
+#define T1D_ZC(i) uint(TAB.v[(i)])
+#define T1D_SC(i) uint(TAB.v[2048u + (i)])
 #include "kernels/t1_decode.h"
 
 // Block descriptor: offset and length of its bytes, (w - 1) | (h - 1) << 5 | orient << 10
@@ -36,7 +37,6 @@ uint g_ctx[19];
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= ndesc) return;
-    U32Buf D = U32Buf(descs);
     uint off = D.v[6u * i], len = D.v[6u * i + 1u], geom = D.v[6u * i + 2u], dst = D.v[6u * i + 3u];
     if (dst == 0xFFFFFFFFu) return;
     float halfStep = uintBitsToFloat(D.v[6u * i + 4u]);
@@ -50,7 +50,6 @@ void main() {
     MqDec q;
     mqd_init(q, off, 0u, len);
     t1d_decode_block(st, q, off, w, h, orient, nbps, passes, dst);
-    U32Buf P = U32Buf(planes);
     for (uint y = 0u; y < h; ++y)
         for (uint x = 0u; x < w; ++x) {
             uint v = P.v[dst + y * stride + x];

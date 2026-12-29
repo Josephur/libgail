@@ -88,7 +88,8 @@ PipelineSummary runPipeline(FrameSource& src, std::vector<std::unique_ptr<Device
         }
         made.push_back(got);
     };
-    for (int d = 0; d < (int)devices.size(); ++d) addSlots(d, o.slotsPerDevice);
+    for (int d = 0; d < (int)devices.size(); ++d)
+        addSlots(d, o.slotsPerDevice > 0 ? o.slotsPerDevice : devices[d]->defaultSlots());
     if (slots.empty()) {
         if (!o.cpuFallback)
             throw DeviceOutOfMemory("no device has memory for a frame: close other GPU applications, or lower the "
@@ -139,6 +140,7 @@ PipelineSummary runPipeline(FrameSource& src, std::vector<std::unique_ptr<Device
     std::mutex srcMutex, outMutex;
     std::condition_variable outCv;
     std::map<long long, std::pair<FrameStats, std::vector<uint8_t>>> pending;
+    std::vector<std::vector<uint8_t>> freeCs;
     long long nextIn = 0, nextOut = 0, active = (long long)slots.size();
     bool eof = false;
     std::exception_ptr error;
@@ -233,7 +235,11 @@ PipelineSummary runPipeline(FrameSource& src, std::vector<std::unique_ptr<Device
                 }
                 {
                     std::lock_guard<std::mutex> l(outMutex);
-                    pending.emplace(st.index, std::make_pair(st, cs));
+                    pending.emplace(st.index, std::make_pair(st, std::move(cs)));
+                    if (!freeCs.empty()) {
+                        cs = std::move(freeCs.back());
+                        freeCs.pop_back();
+                    }
                 }
                 outCv.notify_all();
                 if (giveUpSlot(ref->device)) {
@@ -277,6 +283,10 @@ PipelineSummary runPipeline(FrameSource& src, std::vector<std::unique_ptr<Device
             if (!st.compliant) sum.nonCompliant++;
             sum.framesPerDevice[st.device]++;
             if (o.onFrame) o.onFrame(st, item.second);
+            {
+                std::lock_guard<std::mutex> l(outMutex);
+                if (freeCs.size() < slots.size() + 2) freeCs.push_back(std::move(item.second));
+            }
         } catch (...) {
             // workers must be stopped and joined before the error leaves this function
             fail(std::current_exception());
