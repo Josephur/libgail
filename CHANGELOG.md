@@ -6,7 +6,7 @@ tagged `vX.Y.Z` and published with prebuilt archives on the
 release is binary compatible with the ones before it (see
 [docs/LIBRARY.md](docs/LIBRARY.md#compatibility)).
 
-## Unreleased
+## 1.1.1 — 2026-12-30
 
 Decoder fixes and faster Vulkan encoding on Apple silicon. The C API and ABI are
 unchanged.
