@@ -78,9 +78,23 @@ decoders, and against input that is wrong on purpose.
    API test run clean under AddressSanitizer and UndefinedBehaviorSanitizer; a CI job
    repeats that on every push.
 
-Not covered: Vulkan decoding on AMD and Intel GPUs and on macOS; players using the FFmpeg
+Not covered: Vulkan decoding on AMD and Intel GPUs; players using the FFmpeg
 decoder (mpv, VLC); DCI streams from encoders other than GAIL and OpenJPEG (through
 DCP-o-matic). Streams with more than one quality layer are refused, not decoded.
+
+## Apple silicon
+
+Both native test suites passed on the CPU, MoltenVK, and KosmicKrisp. See
+[benchmark methods and throughput](BENCHMARKS.md#mac-mini-m6).
+
+## 1.1.1 release validation
+
+The 1.1.1 candidate encoded 28 HDR frames at each of 2K and 4K on Linux with the CPU,
+Vulkan, `gail_cuda13`, and `gail_cuda12` on pre-Turing hardware, and on macOS with the
+CPU, MoltenVK, and KosmicKrisp. All 392 codestreams passed `gail-check` and jpylyzer.
+OpenJPEG and FFmpeg decoded every sampled frame. Libdcp `dcpverify` passed all 14
+wrapped sequences without picture problems. DCP-o-matic's verifier reported zero
+errors, SMPTE Bv2.1 errors, and warnings.
 
 ## Results: full 30 s test clip (720 frames, 24 fps, 230 Mbit/s target)
 
