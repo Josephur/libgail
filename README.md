@@ -4,6 +4,8 @@
 
 # GAIL — GPU Accelerated Intraframe Library
 
+**TLDR** GAIL turns video into the picture format used by digital cinema projectors. It can also read those pictures back into frames for playback or editing. It runs on a regular processor and can use a compatible graphics chip to go faster.
+
 A DCI JPEG 2000 encoder and decoder. GAIL turns video into **DCI-compliant JPEG 2000 codestreams** (ISO/IEC 15444-1 with the
 Amd.1 cinema profiles, SMPTE ST 428-1 / ST 429-4) using the GPU for every compute-heavy
 stage, including **EBCOT Tier-1 entropy coding**, and decodes such codestreams back to
@@ -11,7 +13,7 @@ pictures the same way, several times faster than real time at 4K. Encoded frames
 for MXF wrapping and DCP packaging (`scripts/make_dcp.py` does both with asdcplib), and
 every frame is verified by an independent checker.
 
-* **Backends:** Vulkan compute (portable: NVIDIA / AMD / Intel; needs 32-wide subgroups),
+* **Backends:** Vulkan compute (NVIDIA / AMD / Intel and Apple silicon via Metal, with 32-wide subgroups),
   CUDA (optional, fastest on NVIDIA; Maxwell / GTX 750 and newer, as two
   [plugins](#cuda-plugins) next to the library), CPU (reference; Tier-1 coding is
   bit-exact with both GPU backends).
@@ -30,7 +32,7 @@ every frame is verified by an independent checker.
 * **Library (v1):** `libgail.so` / `libgail.dll` / `libgail.dylib` / `libgail.a` with one C
   header, [include/gail/gail.h](include/gail/gail.h): pull, callback or thread-safe blocking
   encoding and decoding, R'G'B' / Y'CbCr / X'Y'Z' input, pkg-config and CMake packages. Linux and Windows
-  (MinGW-w64, and MSVC with CUDA) with GPUs; macOS CPU-only so far. See
+  (MinGW-w64, and MSVC with CUDA) support GPUs, as do Vulkan-enabled builds on Apple silicon macOS. See
   [docs/LIBRARY.md](docs/LIBRARY.md).
 * **Decoder:** DCI 2K and 4K codestreams (GAIL's own and other encoders') to 12-bit
   X'Y'Z' pictures on CUDA, Vulkan or the CPU, at full, half or quarter size. The picture
@@ -42,6 +44,8 @@ every frame is verified by an independent checker.
   decoding a 4K DCP several times faster than FFmpeg's own JPEG 2000 decoder.
 
 ## Results
+
+### Linux with NVIDIA GPUs
 
 *Test system: AMD Ryzen 9 5900X (12 cores / 24 threads), NVIDIA RTX 3090 24 GB + RTX 5060 Ti 16 GB, driver 615.78, CUDA 13.4.*
 
@@ -92,6 +96,26 @@ the GPU rows barely do. A 4K track decodes at 301 fps at half size on both GPUs
 to 137 fps. Method and per-stage times are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#decoding).
 
+### Mac mini M6
+
+GAIL can encode and decode on Apple silicon using the CPU or Vulkan on Metal. On this
+Mac mini, both Vulkan drivers sustained more than 24 fps at 4K when encoding preloaded
+HDR frames.
+
+![Mac mini M6 DCI JPEG 2000 encoding throughput at 2K and 4K for CPU, MoltenVK, and KosmicKrisp](docs/images/macos-throughput.svg)
+
+JPEG 2000 decoding throughput on the same preloaded codestreams, in frames per second.
+
+| Backend | 2K | 4K |
+|---|---:|---:|
+| CPU | 54.8 | 34.3 |
+| Vulkan via MoltenVK | 59.7 | 45.0 |
+| Vulkan via KosmicKrisp | 13.1 | 10.5 |
+
+See [benchmark methods](docs/BENCHMARKS.md#mac-mini-m6).
+
+### Playback on cinema hardware
+
 Playback of GAIL-encoded 4K DCPs has been tested on Christie Solaria One, CP2210 and CP2220
 and NEC NC900C-A projectors, a GDC SR-1000 media block and ScreenWriter Plus 2.7.5-1983
 ([details](docs/VALIDATION.md#playback-on-cinema-hardware)).
@@ -103,8 +127,9 @@ MinGW-w64, macOS arm64), each holding the library, header, `gail.pc` and the too
 `SHA256SUMS` file, are on the [releases page](https://github.com/Josephur/libgail/releases);
 [CHANGELOG.md](CHANGELOG.md) lists what changed in each. To build from source:
 
-Requirements: CMake ≥ 3.20, a C++20 compiler, Vulkan SDK headers + `glslc`, FFmpeg
-(`ffmpeg`, `ffprobe`) at run time. Optional, for the CUDA backend: the CUDA 13 toolkit
+Building GAIL requires CMake ≥ 3.20 and a C++20 compiler. Vulkan builds also require
+Vulkan SDK headers and `glslc`. For video input, the tools use `ffmpeg` and `ffprobe`
+at run time. Optional, for the CUDA backend: the CUDA 13 toolkit
 (Turing and newer GPUs), the CUDA 12.9 toolkit (Maxwell, Pascal, Volta), or both.
 
 ```bash
@@ -127,8 +152,9 @@ Details, including what is tested: [Supported hardware](docs/LIBRARY.md#supporte
 
 `cmake --install build` installs the library, header, `gail.pc` and the CMake package.
 Windows builds cross-compile with MinGW-w64 (`-DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake`)
-or natively with MSVC (needed for CUDA on Windows); macOS builds CPU-only with
-`-DGAIL_ENABLE_VULKAN=OFF`. Details in [docs/LIBRARY.md](docs/LIBRARY.md).
+or natively with MSVC (needed for CUDA on Windows). The prebuilt macOS arm64 archive
+includes the CPU backend. To use the Apple silicon GPU, build from source with Vulkan
+enabled and use MoltenVK or KosmicKrisp. Details in [docs/LIBRARY.md](docs/LIBRARY.md).
 
 ### CUDA plugins
 

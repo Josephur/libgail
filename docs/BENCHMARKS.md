@@ -152,3 +152,30 @@ These are for a test-pattern frame at the 250 Mbit/s limit.
 | Code-blocks packed into warps by a byte budget (long blocks alone, short ones together) in place of 32 blocks per warp sorted by length | Tier-1 for a 4K frame 11.9 → 3.8 ms on the RTX 3090, 10.5 → 6.5 ms on the RTX 5060 Ti |
 | Picture buffers reused in place of a fresh 52 MB allocation per 4K picture | 4K on the RTX 3090 with 3 frames in flight: 61 → 121 fps |
 | More frames in flight (the default is 3 per GPU) | RTX 3090 at 4K: 1 / 3 / 6 frames give 46 / 116 / 149 fps |
+
+## Mac mini M6
+
+Apple M6 with a 12-core CPU, a 12-core GPU and 16 GB of unified memory, running macOS
+27.3. The build used Apple clang 21 and Vulkan SDK 1.4.370.0. The GPU ran through the
+SDK's KosmicKrisp driver or through MoltenVK 1.4.2.
+
+Each figure is the median of three interleaved runs, in frames per second.
+
+| Backend | 2K encode | 4K encode | 2K decode | 4K decode |
+|---|---:|---:|---:|---:|
+| CPU | 29.9 | 11.2 | 54.8 | 34.3 |
+| Vulkan via MoltenVK | 185.6 | 72.6 | 59.7 | 45.0 |
+| Vulkan via KosmicKrisp | 137.2 | 65.0 | 13.1 | 10.5 |
+
+`gail-bench` preloaded 24 frames of 4K HDR PQ footage starting at 10 seconds, then
+looped them three times at 230 Mbit/s and 24 fps with `--rd-skip 0.25`. Each backend
+encoded with two frames in flight, and every benchmark encode passed the DCI check.
+`gail-dec` preloaded the same 24 CPU-encoded codestreams for every backend at each
+resolution and looped them three times, with two CPU slots or three Vulkan slots.
+The first decode warmed up the backend before timing. Both measurements use
+wall-clock throughput.
+
+```bash
+gail-bench -i input.mkv --backend vulkan --profile 4k --start 10 --frames 24 --loops 3 --mbps 230 --rd-skip 0.25 --check
+gail-dec -i frames/ --backend vulkan --frames 24 --loops 3
+```

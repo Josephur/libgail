@@ -22,7 +22,7 @@ backend with no usable device fails (`GAIL_ERROR_UNSUPPORTED`).
 | Backend | Needs | Tested on |
 |---|---|---|
 | **CUDA** | An NVIDIA GPU of the **Maxwell generation or newer** (compute capability 5.0 and up): GeForce GTX 750 Ti / 900 / 10 / 16 and RTX 20, 30, 40, 50, the Quadro / RTX A / RTX PRO and data-center parts of those generations. The [CUDA plugin](#cuda-plugins) for the GPU's generation next to the library, and the **NVIDIA driver** that plugin needs. Nothing else: each plugin has its CUDA runtime inside. | RTX 3090 (Ampere), RTX 5060 Ti (Blackwell) on `gail_cuda13`; GeForce GTX 1070 (Pascal), Tesla V100 and CMP 100-210 (Volta) on `gail_cuda12`; Linux; MSVC build on Windows |
-| **Vulkan** | A GPU with a **Vulkan 1.3** driver and a compute queue, 32-wide subgroups (or subgroup size control that allows 32, as AMD's wave64 parts offer), and the core features `shaderInt64`, `shaderInt16`, `shaderInt8`, 8- and 16-bit storage buffers, `bufferDeviceAddress`, `timelineSemaphore` and `synchronization2`. NVIDIA: Pascal (GTX 10) or newer. AMD RDNA and Intel Arc / Xe drivers advertise all of this. `VK_EXT_memory_budget` and `VK_EXT_pci_bus_info` are used when present (frames-in-flight sizing, device IDs). | RTX 3090 and RTX 5060 Ti, Linux and Windows (under Wine). **AMD and Intel are untested**: the shaders use only core Vulkan 1.3, so they are expected to work; reports welcome |
+| **Vulkan** | A GPU with a **Vulkan 1.3** driver and a compute queue, 32-wide subgroups (or subgroup size control that allows 32, as AMD's wave64 parts offer), and the core features `shaderInt64`, `shaderInt16`, `shaderInt8`, 8- and 16-bit storage buffers, `timelineSemaphore` and `synchronization2`. NVIDIA: Pascal (GTX 10) or newer. AMD RDNA and Intel Arc / Xe drivers advertise all of this. `VK_EXT_memory_budget` and `VK_EXT_pci_bus_info` are used when present (frames-in-flight sizing, device IDs). | RTX 3090 and RTX 5060 Ti, Linux and Windows (under Wine). Apple M6 on macOS with MoltenVK and KosmicKrisp. **AMD and Intel are untested.** |
 | **CPU** | Any x86-64 or arm64 CPU. Multithreaded reference implementation; its Tier-1 coding is bit-exact with the GPU backends. | Linux, Windows, macOS |
 
 * **Older NVIDIA drivers, missing plugins.** A GPU whose plugin is not next to the
@@ -38,8 +38,8 @@ backend with no usable device fails (`GAIL_ERROR_UNSUPPORTED`).
 * **Device memory.** One frame in flight takes about 0.7 GB at 4K and 0.2 GB at 2K; the
   encoder starts as many as fit (3 by default) and runs with one if that is all there is,
   so a 2 GB card works at 4K, slowly. See "Device memory and frames in flight" below.
-* **macOS** is CPU-only until the Vulkan backend has been tried on MoltenVK (see
-  "Building: macOS").
+* **macOS** supports CPU builds and source builds with Vulkan on Apple silicon. See
+  [Building on macOS](#macos).
 
 ### CUDA plugins
 
@@ -223,16 +223,19 @@ ninja -C build && ctest --test-dir build
 ```
 
 * **Toolchain:** Apple clang from the Xcode Command Line Tools, plus CMake and Ninja
-  (Homebrew, or `pip3 install --user cmake ninja`). There are no other dependencies.
+  (Homebrew, or `pip3 install --user cmake ninja`) for the CPU build above.
 * **Output:** `libgail.dylib`, exporting only the `gail_*` functions, depending only on
   `libc++` and `libSystem`; and the static `libgail.a`.
-* **Tested:** the CPU backend, on an Intel macOS 26 virtual machine: both test suites
-  pass, with no compiler warnings. `low_priority` uses the Utility QoS class.
-* **GPU:** CUDA does not exist on macOS. The Vulkan backend compiles against the Vulkan
-  SDK (`-DGAIL_ENABLE_VULKAN=ON` with `glslc` on the path) and loads `libvulkan.1.dylib`
-  or `libMoltenVK.dylib` at run time, but it has not been run on a Mac: MoltenVK must
-  expose the subgroup and 64-bit atomic features the shaders use. Until someone with an
-  Apple-silicon Mac tries it, treat macOS as CPU-only. Reports welcome.
+* **CPU:** both test suites passed on Apple silicon and on an Intel macOS 26 virtual
+  machine. `low_priority` uses the Utility QoS class.
+* **GPU:** install the Vulkan SDK, make `glslc` available on your path, and configure
+  with `-DGAIL_ENABLE_VULKAN=ON`. Use the Vulkan loader with MoltenVK or KosmicKrisp,
+  or load `libMoltenVK.dylib` directly. Run `gail-enc --list-devices` to check whether
+  GAIL can see the GPU. KosmicKrisp uses wall-clock throughput when GPU stage
+  timestamps are unavailable. See [Mac benchmarks](BENCHMARKS.md#mac-mini-m6) and
+  [Apple silicon validation](VALIDATION.md#apple-silicon).
+* **Prebuilt archive:** hosted macOS CI builds and tests the CPU backend for the
+  macOS arm64 release archive.
 
 ## Continuous integration
 

@@ -8,8 +8,8 @@ release is binary compatible with the ones before it (see
 
 ## Unreleased
 
-Fixes to the decoder and the Vulkan backend. The header, binary interface and encoded
-codestreams are unchanged.
+Decoder fixes and faster Vulkan encoding on Apple silicon. The C API and ABI are
+unchanged.
 
 ### Library
 
@@ -33,12 +33,11 @@ codestreams are unchanged.
 
 ### Vulkan backend
 
-* Concurrent multi-slot decoding on MoltenVK could lose the device with Metal error code 9
-  (`Invalid Resource`) when a slot resized or freed buffer-device-address (BDA) buffers
-  while another slot had compute work in flight. The decoder now packs block descriptors
-  before sizing its buffer and pre-sizes it for DCI frames, transfer-only staging buffers
-  no longer request BDA, and BDA buffer destruction synchronizes with active submissions
-  on MoltenVK while keeping full multi-slot concurrency.
+* Uses per-slot storage-buffer descriptors and direct access to unified memory where
+  available. Tiled wavelet transforms and faster Tier-1 coding improve Vulkan throughput.
+* Fixed a MoltenVK device loss during concurrent decoding. The decoder packs block
+  descriptors before sizing its buffers and pre-sizes them for DCI frames. Per-slot
+  storage-buffer descriptors keep resources scoped to the slot using them.
 * Fixed concurrent submissions sharing the same `VkQueue` handle when a GPU has no
   dedicated transfer queue family.
 * Unified-memory GPUs (such as Apple Silicon) allocate host-visible buffers from the same
@@ -49,6 +48,11 @@ codestreams are unchanged.
   yield flat/zeroed timestamps inside a single command buffer) and validated query deltas
   across all Vulkan drivers, falling back explicitly to wall-clock timing when GPU stage
   timestamps are unavailable.
+
+### CPU backend
+
+* Uses Arm SME for the column wavelet transform on supported processors. Rate control
+  and Tier-2 packing also use less CPU time across backends.
 
 ## 1.1.0 — 2026-11-15
 
