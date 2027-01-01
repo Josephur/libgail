@@ -593,7 +593,13 @@ __global__ void __launch_bounds__(64) t1mqKernel(T1mqParams P) {
     if (gid >= P.n) return;
     // Symbols did not fit (pathological content): some chunks were never written, and the
     // host redoes this frame on the CPU
-    if (P.counters[2] & 1u) return;
+    if (P.counters[2] & 1u) {
+        // The scan and compact kernels still run before the host sees the overflow: leave them
+        // empty blocks, not the plane count in word 2 and the previous frame's length in word 3.
+        // Adapted from cinema-jpeg2000-benchmark, MIT, Copyright (c) 2026 James Gardiner.
+        P.info[4 * gid + 1] = P.info[4 * gid + 2] = P.info[4 * gid + 3] = 0;
+        return;
+    }
     const uint32_t cb = P.perm[gid];
     const uint32_t np = P.info[4 * cb + 1];
     if (np == 0) {

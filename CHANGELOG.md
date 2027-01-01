@@ -6,6 +6,16 @@ tagged `vX.Y.Z` and published with prebuilt archives on the
 release is binary compatible with the ones before it (see
 [docs/LIBRARY.md](docs/LIBRARY.md#compatibility)).
 
+## Unreleased
+
+### Library
+
+* CUDA: a frame whose Tier-1 symbols did not fit the device buffer (4K noise, for example)
+  could stop the encoder with "misaligned address" before the CPU fallback took over. The
+  fallback now encodes that frame and the stream goes on. Guard adapted from James
+  Gardiner's patch for 1.1.0 in
+  [cinema-jpeg2000-benchmark](https://github.com/jamiegau/cinema-jpeg2000-benchmark) (MIT).
+
 ## 1.1.1 — 2026-12-30
 
 Decoder fixes and faster Vulkan encoding on Apple silicon. The C API and ABI are
