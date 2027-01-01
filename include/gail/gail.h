@@ -318,6 +318,13 @@ typedef struct gail_config {
        control and Tier-2 for the GPU backends. For encodes in the background of a desktop;
        throughput on an otherwise idle machine is unchanged. */
     int low_priority;
+    /* Non-zero: code every Tier-1 pass. By default the encoder stops coding a block early, at
+       a threshold taken from another frame: faster, but the threshold can change which passes
+       the rate control keeps, so the codestream of a picture can depend on the frames in
+       flight and on where in the stream the encoder was started. With this set it depends
+       only on the picture and the settings, for the same backend, library version and CUDA
+       toolkit. Codestreams differ from the default's, and 4K encoding is slower. */
+    int no_early_termination;
 } gail_config;
 
 /* Defaults: 2K flat, 24 fps, 230 Mbit/s, R'G'B' 16-bit BT.709 SDR input, all GPUs.

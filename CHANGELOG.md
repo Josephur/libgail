@@ -6,6 +6,15 @@ tagged `vX.Y.Z` and published with prebuilt archives on the
 release is binary compatible with the ones before it (see
 [docs/LIBRARY.md](docs/LIBRARY.md#compatibility)).
 
+## Unreleased
+
+### Library
+
+* `gail_config.no_early_termination` (default 0, as before): codes every Tier-1 pass, so a
+  codestream depends only on its picture and the settings, not on the frames in flight or on
+  where in the stream the encoder was started. Slower in 4K; see
+  [docs/LIBRARY.md](docs/LIBRARY.md#reproducible-codestreams).
+
 ## 1.1.1 — 2026-12-30
 
 Decoder fixes and faster Vulkan encoding on Apple silicon. The C API and ABI are

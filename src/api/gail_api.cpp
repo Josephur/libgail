@@ -11,6 +11,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -49,7 +50,7 @@ using namespace gail::api;
 
 // gail_config of the 1.0 header, the smallest a program can pass: keep this at the 1.0 size
 // when fields are added to gail_config.
-constexpr size_t kConfigSizeV1 = sizeof(gail_config);
+constexpr size_t kConfigSizeV1 = offsetof(gail_config, no_early_termination);
 
 // A gail_encoder_encode() call waiting for its frame.
 struct Waiter {
@@ -604,7 +605,7 @@ int gail_encoder_create(const gail_config* c, gail_encoder** encoder) {
         es.profile = profile;
         es.width = e->width;
         es.height = e->height;
-        es.slopeFactor = 0.25;  // Tier-1 early termination, as gail-enc
+        es.slopeFactor = cfg.no_early_termination ? 0.0 : 0.25;  // Tier-1 early termination, as gail-enc
         if (isXyz(in.format)) {
             es.color.transfer = Transfer::Gamma26;
             es.color.primaries = Primaries::XYZ;

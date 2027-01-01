@@ -404,6 +404,21 @@ browser, a player or another encode, so the encoder does not assume the memory i
 
 The same logic drives `gail-enc` / `gail-bench` (`--slots`, `--device-memory MB`).
 
+## Reproducible codestreams
+
+By default the encoder stops coding a block early once further passes look useless, at a
+threshold taken from the frame that finished last. This is faster, but the threshold can
+change which passes the rate control keeps. The same picture can then give slightly
+different, equally compliant codestreams from one run to the next with several frames in
+flight, and after starting an encoder in the middle of a sequence even with one.
+
+`no_early_termination = 1` codes every pass, so a codestream depends only on its picture and
+the settings: use it to compare encodes byte by byte or to resume an interrupted one.
+Codestreams differ from the default's, and 4K encoding is slower. It takes the same backend,
+library version and CUDA toolkit to get the same bytes: the comment marker of each
+codestream names them, and the length of the version string counts in the frame's byte
+budget. `gail-enc --rd-skip 0` is the same setting.
+
 ## CPU threads and priority
 
 * `cpu_threads` sets the CPU backend's worker threads (also used when an auto-mode encoder

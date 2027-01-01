@@ -377,6 +377,51 @@ static void test_noise(void) {
 }
 
 /* ---- binary compatibility ---------------------------------------------------------------- */
+/* ---- no_early_termination: a codestream depends on its own picture only ------------------ */
+#define REPRO_FRAMES 6
+static void test_reproducible(void) {
+    enum { W = 1998, H = 1080 };
+    uint16_t* px = (uint16_t*)malloc((size_t)W * H * 6);
+    for (int off = 0; off < 2; ++off) {
+        gail_config cfg;
+        gail_config_defaults(&cfg);
+        cfg.input.format = GAIL_PIX_XYZ12;
+        cfg.backend = GAIL_BACKEND_CPU;
+        cfg.frames_in_flight = 1;
+        cfg.max_mbps = 100;
+        cfg.no_early_termination = off;
+        gail_encoder* whole = make("reproducible", &cfg);
+        int differ = 0;
+        for (int f = 0; whole && f < REPRO_FRAMES; ++f) {
+            /* a gradient under noise that changes strength from frame to frame */
+            uint32_t rng = 1u + (uint32_t)f;
+            const unsigned amp = 100u + 60u * (unsigned)(f % 3);
+            for (size_t i = 0; i < (size_t)W * H * 3; ++i) {
+                rng = rng * 1664525u + 1013904223u;
+                px[i] = (uint16_t)(1000u + (unsigned)(i / 3 % W) / 2u + (rng >> 16) % amp);
+            }
+            gail_frame fr;
+            memset(&fr, 0, sizeof fr);
+            fr.data[0] = px;
+            gail_packet a, b;
+            memset(&a, 0, sizeof a);
+            memset(&b, 0, sizeof b);
+            gail_encoder* fresh = make("reproducible", &cfg); /* started at this frame */
+            CHECK(fresh && gail_encoder_encode(whole, &fr, &a) == GAIL_OK && gail_encoder_encode(fresh, &fr, &b) == GAIL_OK,
+                  "reproducible: encode %d: %s", f, gail_last_error());
+            CHECK(a.compliant && b.compliant, "reproducible: frame %d not compliant", f);
+            differ += a.size != b.size || !a.data || !b.data || memcmp(a.data, b.data, a.size) != 0;
+            gail_packet_free(&a);
+            gail_packet_free(&b);
+            gail_encoder_destroy(fresh);
+        }
+        gail_encoder_destroy(whole);
+        printf("  no_early_termination %d: %d of %d frames depend on where the encoder started\n", off, differ, REPRO_FRAMES);
+        if (off) CHECK(differ == 0, "no_early_termination: %d codestreams depend on the frames before them", differ);
+    }
+    free(px);
+}
+
 static void test_abi(void) {
     gail_config cfg;
     gail_encoder* e = NULL;
@@ -409,7 +454,21 @@ static void test_abi(void) {
     gail_config_init(&g.c, sizeof g.c);
     CHECK(g.guard == 0x1234, "gail_config_init wrote past the struct");
 
+    /* a program built against the 1.1 header: its config ends before no_early_termination */
+    struct {
+        gail_config c;
+        uint64_t beyond;
+    } older;
+    memset(&older, 0xAB, sizeof older);
+    gail_config_init(&older.c, offsetof(gail_config, no_early_termination));
+    CHECK((unsigned)older.c.no_early_termination == 0xABABABABu, "gail_config_init wrote past a 1.1 config");
+    older.c.input.format = GAIL_PIX_XYZ12;
+    CHECK(gail_encoder_create(&older.c, &e) == GAIL_OK, "config from the 1.1 header: %s", gail_last_error());
+    gail_encoder_destroy(e);
+    e = NULL;
+
     gail_config_defaults(&cfg);
+    CHECK(cfg.no_early_termination == 0, "no_early_termination is not off by default");
     cfg.struct_size = offsetof(gail_config, log);
     CHECK(gail_encoder_create(&cfg, &e) == GAIL_ERROR_INVALID, "config smaller than 1.0 accepted");
 
@@ -1306,6 +1365,7 @@ int main(void) {
     test_cancel(&cfg);
 
     test_noise();
+    test_reproducible();
     test_abi();
     test_decoder();
 
